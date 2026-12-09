@@ -1,0 +1,34 @@
+# Secrets and local runtime state (ADR-0005)
+.env
+.env.*
+!.env.example
+data/
+*.db
+*.db-wal
+*.db-shm
+*.key
+*.har
+*.trace.zip
+.spike1_artifacts/
+.spike3_artifacts/
+
+# Rust
+/target/
+crates/**/target/
+
+# Python
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.ruff_cache/
+
+# Node / TypeScript
+node_modules/
+dist/
+.vite/
+*.tsbuildinfo
+
+# OS / IDE
+.DS_Store
+Thumbs.db
