@@ -65,7 +65,7 @@ async function requestJson<T>(
     throw new ApiClientError(
       response.status,
       errBody?.code ?? `http_${response.status}`,
-      errBody?.message ?? (text || `Request failed with HTTP ${response.status}`)
+      errBody?.message ?? (text || `请求失败（HTTP ${response.status}）`)
     );
   }
 

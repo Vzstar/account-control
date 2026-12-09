@@ -28,20 +28,20 @@ type NavSection = 'accounts' | 'briefs' | 'review' | 'deliveries';
 
 const SECTION_META: Record<NavSection, { title: string; subtitle: string }> = {
   accounts: {
-    title: 'Accounts & Isolation',
-    subtitle: 'Personas, exclusive static Proxy Endpoints, Channel Accounts, Quarantine & Canary Probes',
+    title: '账号与隔离',
+    subtitle: '人设档案、独享静态代理、小红书渠道账号、熔断接管与探针巡检',
   },
   briefs: {
-    title: 'Brief Studio',
-    subtitle: 'Submit structured Briefs, approve optional Canonical Assets, and monitor variant fan-out',
+    title: '选题工作台',
+    subtitle: '提交结构化选题任务、审核母稿资产并监控多账号变体派发',
   },
   review: {
-    title: 'Human Review Gate',
-    subtitle: 'Inspect 3:4 rendered cards, Compliance/Deduplication gates, edit inline, and approve Draft Deliveries',
+    title: '人工审核台',
+    subtitle: '预览 3:4 图文卡片、核验合规与去重门禁、在线编辑重渲染并放行草稿交付',
   },
   deliveries: {
-    title: 'Deliveries & Audit',
-    subtitle: 'Idempotent Draft Deliveries, manual Delivery Reconciliation, Prohibited Rules, and Audit Events',
+    title: '交付与审计',
+    subtitle: '幂等草稿交付队列、人工对账核验、本地违禁词规则与全链路审计日志',
   },
 };
 
@@ -122,14 +122,14 @@ export function App() {
       <aside className="nav-rail">
         <div>
           <div className="brand-block">
-            <div className="brand-kicker">Local Operator Console</div>
+            <div className="brand-kicker">本地运营控制台</div>
             <div className="brand-title">
               <span className="brand-dot" />
-              Account Control
+              账号矩阵控制台
             </div>
           </div>
 
-          <nav className="nav-list" aria-label="Primary Workspace Navigation">
+          <nav className="nav-list" aria-label="主工作区导航">
             <button
               className={`nav-item ${section === 'accounts' ? 'active' : ''}`}
               onClick={() => setSection('accounts')}
@@ -137,10 +137,10 @@ export function App() {
             >
               <span className="nav-item-label">
                 <Shield size={15} />
-                Accounts &amp; Isolation
+                账号与隔离
               </span>
               {quarantinedCount > 0 ? (
-                <span className="nav-count alert">{quarantinedCount} Q</span>
+                <span className="nav-count alert">{quarantinedCount} 熔断</span>
               ) : (
                 <span className="nav-count">{accounts.length}</span>
               )}
@@ -153,7 +153,7 @@ export function App() {
             >
               <span className="nav-item-label">
                 <FilePlus2 size={15} />
-                Brief Studio
+                选题工作台
               </span>
               <span className="nav-count">{briefs.length}</span>
             </button>
@@ -165,7 +165,7 @@ export function App() {
             >
               <span className="nav-item-label">
                 <CheckSquare size={15} />
-                Human Review Gate
+                人工审核台
               </span>
               <span className={`nav-count ${reviewQueue.length > 0 ? 'alert' : ''}`}>
                 {reviewQueue.length}
@@ -179,10 +179,10 @@ export function App() {
             >
               <span className="nav-item-label">
                 <ScrollText size={15} />
-                Deliveries &amp; Audit
+                交付与审计
               </span>
               {reconcileCount > 0 ? (
-                <span className="nav-count alert">{reconcileCount} !</span>
+                <span className="nav-count alert">{reconcileCount} 待处理</span>
               ) : (
                 <span className="nav-count">{deliveries.length}</span>
               )}
@@ -194,14 +194,14 @@ export function App() {
           <div className="health-row">
             <span className="health-indicator">
               <span className={`dot ${health ? 'dot-ok' : 'dot-err'}`} />
-              {health ? 'Rust Core Online' : 'Rust Core Offline'}
+              {health ? 'Rust 核心在线' : 'Rust 核心离线'}
             </span>
             <span className="mono" style={{ fontSize: 11, color: 'var(--ink-rail-muted)' }}>
               {health ? `v${health.version}` : '127.0.0.1:8787'}
             </span>
           </div>
           <div style={{ fontSize: 11, color: 'var(--ink-rail-muted)' }}>
-            Phase 1 · Xiaohongshu Draft-First
+            第一阶段 · 小红书草稿优先
           </div>
         </div>
       </aside>
@@ -220,7 +220,7 @@ export function App() {
             type="button"
           >
             <RefreshCw size={14} />
-            {loading ? 'Syncing...' : 'Sync Workspace'}
+            {loading ? '同步中...' : '同步状态'}
           </button>
         </header>
 
@@ -228,8 +228,8 @@ export function App() {
           {backendOfflineError && (
             <div className="banner banner-amber" style={{ marginBottom: 16 }}>
               <div>
-                <strong>Rust Core API Unreachable (127.0.0.1:8787):</strong> {backendOfflineError}.
-                Start the local Rust core backend and click Sync Workspace.
+                <strong>Rust 核心 API 不可达（127.0.0.1:8787）：</strong> {backendOfflineError}。
+                请先启动本地 Rust 核心服务，再点击「同步状态」。
               </div>
             </div>
           )}

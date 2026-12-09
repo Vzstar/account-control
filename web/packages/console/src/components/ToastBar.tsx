@@ -16,7 +16,7 @@ export function ToastBar({
     <div className={`banner banner-${toast.tone}`} style={{ marginBottom: 18 }}>
       <div>{toast.text}</div>
       <button className="btn btn-sm" onClick={onDismiss} type="button">
-        Dismiss
+        关闭
       </button>
     </div>
   );

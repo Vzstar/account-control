@@ -12,6 +12,7 @@ import {
   BriefStatusBadge,
   VariantStatusBadge,
 } from '../components/StatusBadge.js';
+import { TEMPLATE_LABELS } from '../i18n/labels.js';
 
 interface BriefStudioViewProps {
   briefs: Brief[];
@@ -40,7 +41,6 @@ export function BriefStudioView({
   const [briefDetail, setBriefDetail] = useState<BriefDetailResponse | null>(null);
   const [loadingDetail, setLoadingDetail] = useState(false);
 
-  // Editable Canonical Asset fields when status === canonical_review_pending
   const [editCoreAngle, setEditCoreAngle] = useState('');
   const [editHeadline, setEditHeadline] = useState('');
   const [editKeyPoints, setEditKeyPoints] = useState('');
@@ -98,11 +98,11 @@ export function BriefStudioView({
   async function handleSubmitBrief(e: React.FormEvent) {
     e.preventDefault();
     if (!title.trim() || !topicInstruction.trim()) {
-      onNotify('amber', 'Brief title and topic instruction are required.');
+      onNotify('amber', '请填写选题标题与创作指令。');
       return;
     }
     if (selectedAccountIds.length === 0) {
-      onNotify('amber', 'Select at least one target Channel Account.');
+      onNotify('amber', '请至少选择一个目标渠道账号。');
       return;
     }
 
@@ -128,7 +128,7 @@ export function BriefStudioView({
       await onRefresh();
       setSelectedBriefId(created.id);
       await loadBriefDetail(created.id);
-      onNotify('emerald', `Brief "${created.title}" submitted.`);
+      onNotify('emerald', `选题「${created.title}」已提交。`);
     } catch (err) {
       onNotify('rose', formatError(err));
     } finally {
@@ -160,7 +160,7 @@ export function BriefStudioView({
       });
       await onRefresh();
       await loadBriefDetail(briefDetail.brief.id);
-      onNotify('emerald', 'Canonical Asset approved; fan-out to target accounts resumed.');
+      onNotify('emerald', '母稿已审核通过，正在向目标账号派发变体。');
     } catch (err) {
       onNotify('rose', formatError(err));
     } finally {
@@ -172,49 +172,48 @@ export function BriefStudioView({
     <div className="grid-sidebar" style={{ gridTemplateColumns: '420px minmax(0, 1fr)' }}>
       <form className="panel stack" onSubmit={handleSubmitBrief}>
         <div>
-          <h2 className="panel-title">Submit Production Brief</h2>
+          <h2 className="panel-title">提交选题任务</h2>
           <p className="panel-subtitle">
-            Generates a structured Canonical Asset, then fans out differentiated Account Variants
-            and 3:4 Platform Renditions.
+            先生成结构化母稿资产，再按各账号人设派发差异化文案变体与 3:4 图文卡片。
           </p>
         </div>
 
         <div className="field">
-          <label htmlFor="brief-title">Brief Title</label>
+          <label htmlFor="brief-title">选题标题</label>
           <input
             id="brief-title"
             className="input"
-            placeholder="e.g. 秋季通勤效率工具清单"
+            placeholder="例如：秋季通勤效率工具清单"
             value={title}
             onChange={(e) => setTitle(e.target.value)}
           />
         </div>
 
         <div className="field">
-          <label htmlFor="brief-topic">Topic Instruction</label>
+          <label htmlFor="brief-topic">创作指令</label>
           <textarea
             id="brief-topic"
             className="textarea"
             style={{ minHeight: 100 }}
-            placeholder="Describe core angle, target reader pain points, and key facts to highlight..."
+            placeholder="说明核心观点、目标读者痛点及必须涵盖的关键信息..."
             value={topicInstruction}
             onChange={(e) => setTopicInstruction(e.target.value)}
           />
         </div>
 
         <div className="field">
-          <label htmlFor="brief-ref">Reference Text / Notes (optional)</label>
+          <label htmlFor="brief-ref">参考素材 / 补充笔记（选填）</label>
           <textarea
             id="brief-ref"
             className="textarea"
-            placeholder="Paste source notes, product specs, or quotes..."
+            placeholder="粘贴原始笔记、产品参数或参考资料..."
             value={referenceText}
             onChange={(e) => setReferenceText(e.target.value)}
           />
         </div>
 
         <div className="field">
-          <label htmlFor="brief-imgs">Raw Local Image Paths (optional, one per line)</label>
+          <label htmlFor="brief-imgs">本地原始图片路径（选填，每行一条）</label>
           <textarea
             id="brief-imgs"
             className="textarea mono"
@@ -227,18 +226,18 @@ export function BriefStudioView({
 
         <div className="field">
           <label>
-            <span>Target Channel Accounts ({selectedAccountIds.length} selected)</span>
+            <span>目标渠道账号（已选 {selectedAccountIds.length} 个）</span>
             <button
               className="btn btn-sm"
               onClick={selectAllActiveAccounts}
               type="button"
             >
-              Select Active
+              全选运行中账号
             </button>
           </label>
           {accounts.length === 0 ? (
             <div className="empty-state" style={{ padding: 14 }}>
-              No Channel Accounts available. Register accounts first.
+              暂无可用渠道账号，请先前往「账号与隔离」登记账号。
             </div>
           ) : (
             <div
@@ -287,12 +286,12 @@ export function BriefStudioView({
             checked={requireCanonicalReview}
             onChange={(e) => setRequireCanonicalReview(e.target.checked)}
           />
-          <span>Pause after Canonical Asset generation for editorial review</span>
+          <span>生成母稿后暂停，等待人工审核确认再派发变体</span>
         </label>
 
         <button className="btn btn-accent" disabled={submitting} type="submit">
           <Send size={14} />
-          {submitting ? 'Submitting Brief...' : 'Submit Brief'}
+          {submitting ? '提交中...' : '提交选题'}
         </button>
       </form>
 
@@ -300,9 +299,9 @@ export function BriefStudioView({
         <div className="panel">
           <div className="panel-header">
             <div>
-              <h2 className="panel-title">Production Briefs ({briefs.length})</h2>
+              <h2 className="panel-title">选题任务列表（{briefs.length}）</h2>
               <p className="panel-subtitle">
-                Select a Brief to inspect Canonical Asset approval state and Account Variant progress.
+                点击任一选题，查看母稿审核状态与各账号变体生成进度。
               </p>
             </div>
             <button
@@ -314,21 +313,21 @@ export function BriefStudioView({
               type="button"
             >
               <RefreshCw size={13} />
-              Refresh
+              刷新
             </button>
           </div>
 
           {briefs.length === 0 ? (
-            <div className="empty-state">No Briefs submitted yet.</div>
+            <div className="empty-state">尚未提交任何选题任务。</div>
           ) : (
             <div className="table-wrap">
               <table>
                 <thead>
                   <tr>
-                    <th>Brief</th>
-                    <th>Status</th>
-                    <th>Target Accounts</th>
-                    <th>Canonical Review</th>
+                    <th>选题</th>
+                    <th>状态</th>
+                    <th>目标账号数</th>
+                    <th>母稿审核</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -353,7 +352,7 @@ export function BriefStudioView({
                           <BriefStatusBadge status={b.status} />
                         </td>
                         <td className="mono">{b.target_account_ids?.length ?? 0}</td>
-                        <td>{b.require_canonical_review ? 'Required' : 'Auto fan-out'}</td>
+                        <td>{b.require_canonical_review ? '需人工确认' : '自动派发'}</td>
                       </tr>
                     );
                   })}
@@ -369,13 +368,15 @@ export function BriefStudioView({
               <div className="row">
                 <FileText size={16} />
                 <h2 className="panel-title">
-                  Brief Inspector{briefDetail ? `: ${briefDetail.brief.title}` : ''}
+                  选题详情{briefDetail ? `：${briefDetail.brief.title}` : ''}
                 </h2>
               </div>
               {briefDetail && <BriefStatusBadge status={briefDetail.brief.status} />}
             </div>
 
-            {loadingDetail && <div style={{ color: 'var(--ink-muted)' }}>Loading brief detail...</div>}
+            {loadingDetail && (
+              <div style={{ color: 'var(--ink-muted)' }}>正在加载选题详情...</div>
+            )}
 
             {!loadingDetail && briefDetail && (
               <>
@@ -398,16 +399,16 @@ export function BriefStudioView({
                     }}
                   >
                     <div className="row-between">
-                      <strong>Canonical Asset</strong>
+                      <strong>母稿资产</strong>
                       {briefDetail.brief.status === 'canonical_review_pending' && (
-                        <span className="badge badge-amber">Awaiting Operator Approval</span>
+                        <span className="badge badge-amber">待人工审核确认</span>
                       )}
                     </div>
 
                     {briefDetail.brief.status === 'canonical_review_pending' ? (
                       <div className="stack" style={{ gap: 10 }}>
                         <div className="field">
-                          <label htmlFor="ca-headline">Headline</label>
+                          <label htmlFor="ca-headline">核心标题</label>
                           <input
                             id="ca-headline"
                             className="input"
@@ -416,7 +417,7 @@ export function BriefStudioView({
                           />
                         </div>
                         <div className="field">
-                          <label htmlFor="ca-angle">Core Angle</label>
+                          <label htmlFor="ca-angle">核心切入点</label>
                           <input
                             id="ca-angle"
                             className="input"
@@ -425,7 +426,7 @@ export function BriefStudioView({
                           />
                         </div>
                         <div className="field">
-                          <label htmlFor="ca-points">Key Points (one per line)</label>
+                          <label htmlFor="ca-points">核心要点（每行一条）</label>
                           <textarea
                             id="ca-points"
                             className="textarea"
@@ -434,7 +435,7 @@ export function BriefStudioView({
                           />
                         </div>
                         <div className="field">
-                          <label htmlFor="ca-outline">Body Outline</label>
+                          <label htmlFor="ca-outline">正文大纲</label>
                           <textarea
                             id="ca-outline"
                             className="textarea"
@@ -444,7 +445,7 @@ export function BriefStudioView({
                         </div>
                         <div className="grid-2" style={{ gap: 10 }}>
                           <div className="field">
-                            <label htmlFor="ca-tags">Suggested Hashtags</label>
+                            <label htmlFor="ca-tags">建议话题标签</label>
                             <input
                               id="ca-tags"
                               className="input"
@@ -453,7 +454,7 @@ export function BriefStudioView({
                             />
                           </div>
                           <div className="field">
-                            <label htmlFor="ca-count">Target Card Count</label>
+                            <label htmlFor="ca-count">目标卡片张数</label>
                             <input
                               id="ca-count"
                               type="number"
@@ -473,26 +474,26 @@ export function BriefStudioView({
                             type="button"
                           >
                             <CheckCircle2 size={15} />
-                            {approvingCanonical
-                              ? 'Approving...'
-                              : 'Approve Canonical Asset & Fan Out'}
+                            {approvingCanonical ? '放行中...' : '通过母稿并派发变体'}
                           </button>
                         </div>
                       </div>
                     ) : (
                       <div className="stack" style={{ gap: 6, fontSize: 13 }}>
                         <div>
-                          <strong>Headline:</strong> {briefDetail.canonical_asset.headline}
+                          <strong>核心标题：</strong>
+                          {briefDetail.canonical_asset.headline}
                         </div>
                         <div>
-                          <strong>Core Angle:</strong> {briefDetail.canonical_asset.core_angle}
+                          <strong>核心切入点：</strong>
+                          {briefDetail.canonical_asset.core_angle}
                         </div>
                         <div>
-                          <strong>Key Points:</strong>{' '}
+                          <strong>核心要点：</strong>
                           {briefDetail.canonical_asset.key_points.join(' / ')}
                         </div>
                         <div>
-                          <strong>Hashtags:</strong>{' '}
+                          <strong>话题标签：</strong>
                           {briefDetail.canonical_asset.suggested_hashtags
                             .map((t) => `#${t.replace(/^#/, '')}`)
                             .join(' ')}
@@ -504,31 +505,31 @@ export function BriefStudioView({
 
                 <div>
                   <div className="row-between" style={{ marginBottom: 8 }}>
-                    <strong>Account Variants ({briefDetail.variants.length})</strong>
+                    <strong>账号变体（{briefDetail.variants.length}）</strong>
                     {briefDetail.variants.some((v) => v.status === 'human_review_pending') && (
                       <button
                         className="btn btn-sm btn-accent"
                         onClick={onJumpToReview}
                         type="button"
                       >
-                        Open Human Review Gate
+                        前往人工审核台
                       </button>
                     )}
                   </div>
                   {briefDetail.variants.length === 0 ? (
                     <div style={{ fontSize: 12, color: 'var(--ink-muted)' }}>
-                      No Account Variants generated yet.
+                      暂未生成账号变体。
                     </div>
                   ) : (
                     <div className="table-wrap">
                       <table>
                         <thead>
                           <tr>
-                            <th>Account</th>
-                            <th>Title</th>
-                            <th>Template</th>
-                            <th>Status</th>
-                            <th>Gates</th>
+                            <th>账号</th>
+                            <th>笔记标题</th>
+                            <th>模板</th>
+                            <th>状态</th>
+                            <th>门禁结果</th>
                           </tr>
                         </thead>
                         <tbody>
@@ -536,7 +537,7 @@ export function BriefStudioView({
                             <tr key={v.id}>
                               <td>{v.account_display_name ?? v.account_id}</td>
                               <td>{v.title}</td>
-                              <td className="mono">{v.template_id}</td>
+                              <td>{TEMPLATE_LABELS[v.template_id]}</td>
                               <td>
                                 <VariantStatusBadge status={v.status} />
                               </td>
@@ -550,8 +551,7 @@ export function BriefStudioView({
                                           : 'badge-rose'
                                       }`}
                                     >
-                                      Compliance:{' '}
-                                      {v.compliance_report.passed ? 'PASS' : 'FAIL'}
+                                      合规：{v.compliance_report.passed ? '通过' : '未通过'}
                                     </span>
                                   )}
                                   {v.deduplication_report && (
@@ -562,8 +562,7 @@ export function BriefStudioView({
                                           : 'badge-rose'
                                       }`}
                                     >
-                                      Dedup:{' '}
-                                      {v.deduplication_report.passed ? 'PASS' : 'FLAG'}
+                                      去重：{v.deduplication_report.passed ? '通过' : '告警'}
                                     </span>
                                   )}
                                 </div>

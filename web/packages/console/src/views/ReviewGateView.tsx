@@ -21,6 +21,11 @@ import {
 } from '@account-control/shared-types';
 import { api, formatError } from '../api/client.js';
 import { Badge, VariantStatusBadge } from '../components/StatusBadge.js';
+import {
+  CARD_KIND_LABELS,
+  TEMPLATE_LABELS,
+  formatDedupScope,
+} from '../i18n/labels.js';
 
 interface ReviewGateViewProps {
   queue: AccountVariant[];
@@ -68,7 +73,6 @@ export function ReviewGateView({
   const [slideIndex, setSlideIndex] = useState(0);
   const [showSafeZone, setShowSafeZone] = useState(false);
 
-  // Editable fields for the active variant
   const [title, setTitle] = useState('');
   const [body, setBody] = useState('');
   const [hashtagsText, setHashtagsText] = useState('');
@@ -176,7 +180,7 @@ export function ReviewGateView({
       await onRefresh();
       onNotify(
         'emerald',
-        'Variant updated, 3:4 cards re-rendered, and Compliance/Deduplication gates re-evaluated.'
+        '变体已保存，3:4 卡片已重新渲染并完成合规与去重门禁复检。'
       );
     } catch (err) {
       onNotify('rose', formatError(err));
@@ -197,7 +201,7 @@ export function ReviewGateView({
       await onRefresh();
       onNotify(
         'emerald',
-        `Approved "${activeVariant.title}" and enqueued jittered Draft Delivery.`
+        `已放行「${activeVariant.title}」，已加入错峰草稿交付队列。`
       );
     } catch (err) {
       onNotify('rose', formatError(err));
@@ -215,7 +219,7 @@ export function ReviewGateView({
       });
       setCheckedIds((prev) => prev.filter((id) => id !== activeVariant.id));
       await onRefresh();
-      onNotify('amber', `Rejected variant "${activeVariant.title}".`);
+      onNotify('amber', `已驳回变体「${activeVariant.title}」。`);
     } catch (err) {
       onNotify('rose', formatError(err));
     } finally {
@@ -241,11 +245,11 @@ export function ReviewGateView({
     await onRefresh();
     setBusyAction(null);
     if (errors.length === 0) {
-      onNotify('emerald', `Batch-approved ${okCount} Account Variant(s) into Draft Delivery queue.`);
+      onNotify('emerald', `已批量放行 ${okCount} 条账号变体并加入草稿交付队列。`);
     } else {
       onNotify(
         'amber',
-        `Approved ${okCount}/${validIds.length}; failures: ${errors.join(' | ')}`
+        `已放行 ${okCount}/${validIds.length} 条；失败项：${errors.join(' | ')}`
       );
     }
   }
@@ -263,21 +267,21 @@ export function ReviewGateView({
               onClick={() => setFilter('all')}
               type="button"
             >
-              All ({queue.length})
+              全部（{queue.length}）
             </button>
             <button
               className={`tab-btn ${filter === 'flagged' ? 'active' : ''}`}
               onClick={() => setFilter('flagged')}
               type="button"
             >
-              Red-Flagged ({flaggedCount})
+              异常标红（{flaggedCount}）
             </button>
             <button
               className={`tab-btn ${filter === 'clean' ? 'active' : ''}`}
               onClick={() => setFilter('clean')}
               type="button"
             >
-              Clean ({cleanCount})
+              校验通过（{cleanCount}）
             </button>
           </div>
         </div>
@@ -289,7 +293,7 @@ export function ReviewGateView({
             onClick={selectAllClean}
             type="button"
           >
-            Select All Clean ({cleanCount})
+            全选通过项（{cleanCount}）
           </button>
           <button
             className="btn btn-sm btn-emerald"
@@ -298,18 +302,18 @@ export function ReviewGateView({
             type="button"
           >
             <CheckCheck size={14} />
-            Batch Approve ({checkedIds.length})
+            批量放行（{checkedIds.length}）
           </button>
           <button className="btn btn-sm" onClick={() => void onRefresh()} type="button">
             <RefreshCw size={13} />
-            Refresh
+            刷新
           </button>
         </div>
       </div>
 
       {filteredQueue.length === 0 ? (
         <div className="panel empty-state">
-          No Account Variants currently awaiting Human Review Gate in this filter.
+          当前筛选条件下暂无待人工审核的账号变体。
         </div>
       ) : (
         <div className="grid-sidebar" style={{ gridTemplateColumns: '320px minmax(0, 1fr)' }}>
@@ -339,15 +343,15 @@ export function ReviewGateView({
                       />
                       <span>{variant.account_display_name ?? variant.account_id}</span>
                     </label>
-                    <Badge tone="slate">{variant.template_id}</Badge>
+                    <Badge tone="slate">{TEMPLATE_LABELS[variant.template_id]}</Badge>
                   </div>
                   <div style={{ fontWeight: 700, fontSize: 13 }}>
-                    {variant.title || '(Untitled variant)'}
+                    {variant.title || '（未命名变体）'}
                   </div>
                   <div className="row" style={{ gap: 6 }}>
                     {variant.compliance_report && (
                       <Badge tone={variant.compliance_report.passed ? 'emerald' : 'rose'}>
-                        Compliance: {variant.compliance_report.passed ? 'OK' : 'FAIL'}
+                        合规：{variant.compliance_report.passed ? '通过' : '未通过'}
                       </Badge>
                     )}
                     {variant.deduplication_report && (
@@ -359,12 +363,12 @@ export function ReviewGateView({
                             : 'rose'
                         }
                       >
-                        Dedup:{' '}
+                        去重：
                         {variant.deduplication_report.retries_exhausted
-                          ? 'RETRIES EXHAUSTED'
+                          ? '重试耗尽'
                           : variant.deduplication_report.passed
-                            ? 'OK'
-                            : 'FLAG'}
+                            ? '通过'
+                            : '告警'}
                       </Badge>
                     )}
                   </div>
@@ -375,36 +379,31 @@ export function ReviewGateView({
 
           {activeVariant && (
             <div className="stack">
-              {/* Red-flag banner when retries exhausted or gate failed */}
               {isVariantFlagged(activeVariant) && (
                 <div className="banner banner-rose">
                   <div className="row">
                     <AlertTriangle size={16} />
                     <div>
-                      <strong>Gate Alert — Operator Judgment Required:</strong>{' '}
+                      <strong>门禁告警 —— 需人工复核：</strong>
                       {activeVariant.deduplication_report?.retries_exhausted
-                        ? 'Automated differentiation retries (2/2) exhausted. Inspect similarity metrics below and edit copy or template before approving.'
-                        : 'One or more Compliance, Deduplication, or Safe-Zone checks failed. Edit inline and re-render to resolve.'}
+                        ? '自动差异化改写重试（2/2）已耗尽。请查看下方相似度指标，修改文案或切换模板后重新渲染再决定是否放行。'
+                        : '存在未通过的合规、去重或安全区校验项。请在线修改并重新渲染以消除告警。'}
                     </div>
                   </div>
                 </div>
               )}
 
-              {/* Gate Reports + 3:4 Card Preview */}
               <div className="panel grid-2" style={{ gridTemplateColumns: '360px minmax(0, 1fr)' }}>
                 <div className="stack" style={{ alignItems: 'center' }}>
                   <div className="row-between" style={{ width: '100%' }}>
-                    <strong>
-                      3:4 Platform Rendition ({previewUrls.length} card
-                      {previewUrls.length === 1 ? '' : 's'})
-                    </strong>
+                    <strong>3:4 卡片预览（共 {previewUrls.length} 张）</strong>
                     <button
                       className={`btn btn-sm ${showSafeZone ? 'btn-primary' : ''}`}
                       onClick={() => setShowSafeZone((v) => !v)}
                       type="button"
                     >
                       <Eye size={13} />
-                      Safe Zone
+                      安全区参考线
                     </button>
                   </div>
 
@@ -412,7 +411,7 @@ export function ReviewGateView({
                     {currentPreviewUrl ? (
                       <img
                         src={currentPreviewUrl}
-                        alt={`Rendered Xiaohongshu card ${slideIndex + 1}`}
+                        alt={`小红书图文卡片预览第 ${slideIndex + 1} 张`}
                       />
                     ) : (
                       <div
@@ -426,8 +425,7 @@ export function ReviewGateView({
                           textAlign: 'center',
                         }}
                       >
-                        No rendered PNG preview URL available yet. Save &amp; re-render to
-                        generate cards.
+                        暂无已渲染的 PNG 预览图，请点击「保存并重渲染复检」生成卡片。
                       </div>
                     )}
                     {showSafeZone && (
@@ -444,6 +442,7 @@ export function ReviewGateView({
                   {previewUrls.length > 1 && (
                     <div className="row">
                       <button
+                        aria-label="上一张卡片"
                         className="btn btn-sm"
                         disabled={slideIndex <= 0}
                         onClick={() => setSlideIndex((i) => Math.max(0, i - 1))}
@@ -456,6 +455,7 @@ export function ReviewGateView({
                         {String(previewUrls.length).padStart(2, '0')}
                       </span>
                       <button
+                        aria-label="下一张卡片"
                         className="btn btn-sm"
                         disabled={slideIndex >= previewUrls.length - 1}
                         onClick={() =>
@@ -476,16 +476,15 @@ export function ReviewGateView({
                         {activeVariant.account_display_name ?? activeVariant.account_id}
                       </h2>
                       <div className="mono" style={{ fontSize: 11, color: 'var(--ink-muted)' }}>
-                        Variant {activeVariant.id}
+                        变体 ID：{activeVariant.id}
                         {activeVariant.rendition
-                          ? ` · Rendition v${activeVariant.rendition.version}`
+                          ? ` · 渲染版本 v${activeVariant.rendition.version}`
                           : ''}
                       </div>
                     </div>
                     <VariantStatusBadge status={activeVariant.status} />
                   </div>
 
-                  {/* Compliance Gate Report */}
                   <div
                     className="stack"
                     style={{
@@ -504,15 +503,14 @@ export function ReviewGateView({
                     }}
                   >
                     <div className="row-between">
-                      <strong>Compliance Gate</strong>
+                      <strong>合规门禁</strong>
                       <div className="row" style={{ gap: 6 }}>
                         <Badge
                           tone={
                             activeVariant.ai_disclosure_enabled ? 'emerald' : 'rose'
                           }
                         >
-                          AI Disclosure:{' '}
-                          {activeVariant.ai_disclosure_enabled ? 'ON' : 'OFF'}
+                          AI 声明：{activeVariant.ai_disclosure_enabled ? '已开启' : '未开启'}
                         </Badge>
                         {activeVariant.compliance_report && (
                           <Badge
@@ -520,7 +518,7 @@ export function ReviewGateView({
                               activeVariant.compliance_report.passed ? 'emerald' : 'rose'
                             }
                           >
-                            {activeVariant.compliance_report.passed ? 'PASSED' : 'VIOLATIONS'}
+                            {activeVariant.compliance_report.passed ? '通过' : '存在违规'}
                           </Badge>
                         )}
                       </div>
@@ -532,19 +530,18 @@ export function ReviewGateView({
                         {activeVariant.compliance_report.violations.map((v, idx) => (
                           <li key={idx}>
                             {v.field ? <span className="mono">[{v.field}] </span> : null}
-                            {v.matched ? <strong>&ldquo;{v.matched}&rdquo; </strong> : null}
+                            {v.matched ? <strong>「{v.matched}」</strong> : null}
                             {v.message}
                           </li>
                         ))}
                       </ul>
                     ) : (
                       <div style={{ fontSize: 12, color: 'var(--ink-secondary)' }}>
-                        No prohibited terms or platform limit violations detected.
+                        未检测到违禁词或平台字数规范违规。
                       </div>
                     )}
                   </div>
 
-                  {/* Deduplication Gate Report */}
                   <div
                     className="stack"
                     style={{
@@ -563,7 +560,7 @@ export function ReviewGateView({
                     }}
                   >
                     <div className="row-between">
-                      <strong>Deduplication Gate</strong>
+                      <strong>去重门禁</strong>
                       {activeVariant.deduplication_report && (
                         <Badge
                           tone={
@@ -574,17 +571,17 @@ export function ReviewGateView({
                           }
                         >
                           {activeVariant.deduplication_report.retries_exhausted
-                            ? 'RETRIES EXHAUSTED'
+                            ? '重试耗尽'
                             : activeVariant.deduplication_report.passed
-                              ? 'PASSED'
-                              : 'HIGH SIMILARITY'}
+                              ? '通过'
+                              : '相似度过高'}
                         </Badge>
                       )}
                     </div>
 
                     <div className="metric-grid">
                       <div className="metric-card" style={{ background: '#ffffff' }}>
-                        <div className="metric-label">Sibling Cosine</div>
+                        <div className="metric-label">同批余弦相似度</div>
                         <div className="metric-value mono">
                           {activeVariant.deduplication_report?.max_sibling_similarity !==
                           undefined
@@ -593,7 +590,7 @@ export function ReviewGateView({
                         </div>
                       </div>
                       <div className="metric-card" style={{ background: '#ffffff' }}>
-                        <div className="metric-label">30d History Cosine</div>
+                        <div className="metric-label">30天历史余弦</div>
                         <div className="metric-value mono">
                           {activeVariant.deduplication_report?.max_history_similarity !==
                           undefined
@@ -602,13 +599,13 @@ export function ReviewGateView({
                         </div>
                       </div>
                       <div className="metric-card" style={{ background: '#ffffff' }}>
-                        <div className="metric-label">Min pHash Dist</div>
+                        <div className="metric-label">最小 pHash 距离</div>
                         <div className="metric-value mono">
                           {activeVariant.deduplication_report?.min_phash_distance ?? '—'}
                         </div>
                       </div>
                       <div className="metric-card" style={{ background: '#ffffff' }}>
-                        <div className="metric-label">Auto-Retries</div>
+                        <div className="metric-label">自动改写重试</div>
                         <div className="metric-value mono">
                           {activeVariant.deduplication_report?.retry_count ??
                             activeVariant.retry_count ??
@@ -618,6 +615,24 @@ export function ReviewGateView({
                       </div>
                     </div>
 
+                    {activeVariant.deduplication_report?.matches &&
+                      activeVariant.deduplication_report.matches.length > 0 && (
+                        <div className="stack" style={{ gap: 4, fontSize: 12 }}>
+                          {activeVariant.deduplication_report.matches.map((m, idx) => (
+                            <div key={`${m.target_id}-${idx}`} className="row" style={{ gap: 6 }}>
+                              <Badge tone="slate">{formatDedupScope(m.scope)}</Badge>
+                              <span className="mono">{m.target_id}</span>
+                              <span style={{ color: 'var(--ink-secondary)' }}>
+                                文本相似度 {m.text_similarity.toFixed(3)}
+                                {m.min_phash_distance !== undefined && m.min_phash_distance !== null
+                                  ? ` · 最小 pHash 距离 ${m.min_phash_distance}`
+                                  : ''}
+                              </span>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+
                     {activeVariant.deduplication_report?.reason && (
                       <div style={{ fontSize: 12, color: '#991b1b' }}>
                         {activeVariant.deduplication_report.reason}
@@ -625,7 +640,6 @@ export function ReviewGateView({
                     )}
                   </div>
 
-                  {/* Decision Bar */}
                   <div
                     className="stack"
                     style={{
@@ -637,7 +651,7 @@ export function ReviewGateView({
                   >
                     <div className="row-between">
                       <div className="field" style={{ flex: 1, minWidth: 190 }}>
-                        <label htmlFor="sched-after">Optional Schedule After</label>
+                        <label htmlFor="sched-after">定时交付时间（选填）</label>
                         <input
                           id="sched-after"
                           type="datetime-local"
@@ -654,7 +668,7 @@ export function ReviewGateView({
                         type="button"
                       >
                         <Check size={15} />
-                        Approve for Draft Delivery
+                        放行并加入草稿队列
                       </button>
                     </div>
 
@@ -662,7 +676,7 @@ export function ReviewGateView({
                       <input
                         className="input"
                         style={{ flex: 1 }}
-                        placeholder="Optional rejection reason..."
+                        placeholder="选填驳回原因..."
                         value={rejectReason}
                         onChange={(e) => setRejectReason(e.target.value)}
                       />
@@ -673,21 +687,19 @@ export function ReviewGateView({
                         type="button"
                       >
                         <X size={15} />
-                        Reject Variant
+                        驳回变体
                       </button>
                     </div>
                   </div>
                 </div>
               </div>
 
-              {/* Inline Edit + Immediate Re-Render & Re-Gate Form */}
               <form className="panel stack" onSubmit={handleSaveAndRerender}>
                 <div className="row-between">
                   <div>
-                    <h3 className="panel-title">Inline Edit &amp; Immediate Re-Render</h3>
+                    <h3 className="panel-title">在线编辑与即时重渲染</h3>
                     <p className="panel-subtitle">
-                      Calls PATCH /api/v1/variants/{'{id}'} to re-render 3:4 PNGs and re-run
-                      Compliance &amp; Deduplication gates immediately.
+                      保存修改后将立即重新渲染 3:4 PNG 卡片，并复跑合规与去重门禁校验。
                     </p>
                   </div>
                   <button
@@ -696,14 +708,14 @@ export function ReviewGateView({
                     type="submit"
                   >
                     <Save size={14} />
-                    {busyAction === 'save' ? 'Re-rendering...' : 'Save, Re-render & Re-gate'}
+                    {busyAction === 'save' ? '重渲染中...' : '保存并重渲染复检'}
                   </button>
                 </div>
 
                 <div className="grid-2">
                   <div className="field">
                     <label htmlFor="v-title">
-                      <span>Xiaohongshu Title</span>
+                      <span>小红书笔记标题</span>
                       <span
                         className="mono"
                         style={{ color: title.length > 20 ? 'var(--rose)' : 'var(--ink-muted)' }}
@@ -721,7 +733,7 @@ export function ReviewGateView({
 
                   <div className="grid-2" style={{ gap: 10 }}>
                     <div className="field">
-                      <label htmlFor="v-tpl">Card Template</label>
+                      <label htmlFor="v-tpl">卡片模板</label>
                       <select
                         id="v-tpl"
                         className="select"
@@ -730,14 +742,14 @@ export function ReviewGateView({
                       >
                         {TEMPLATE_IDS.map((t) => (
                           <option key={t} value={t}>
-                            {t}
+                            {TEMPLATE_LABELS[t]}
                           </option>
                         ))}
                       </select>
                     </div>
 
                     <div className="field">
-                      <label htmlFor="v-tags">Hashtags (comma separated)</label>
+                      <label htmlFor="v-tags">话题标签（逗号分隔）</label>
                       <input
                         id="v-tags"
                         className="input"
@@ -750,7 +762,7 @@ export function ReviewGateView({
 
                 <div className="field">
                   <label htmlFor="v-body">
-                    <span>Body Copy</span>
+                    <span>正文文案</span>
                     <span
                       className="mono"
                       style={{ color: body.length > 1000 ? 'var(--rose)' : 'var(--ink-muted)' }}
@@ -773,18 +785,15 @@ export function ReviewGateView({
                     checked={aiDisclosure}
                     onChange={(e) => setAiDisclosure(e.target.checked)}
                   />
-                  <span>
-                    Enable mandatory Xiaohongshu AI-generated content disclosure (ADR-0002 default:
-                    ON)
-                  </span>
+                  <span>开启小红书 AI 生成内容合规声明（默认开启）</span>
                 </label>
 
                 <div className="stack" style={{ gap: 12 }}>
                   <div className="row-between">
-                    <strong>Structured 3:4 Cards ({cards.length})</strong>
+                    <strong>结构化 3:4 卡片内容（{cards.length} 张）</strong>
                     <button className="btn btn-sm" onClick={addCard} type="button">
                       <Plus size={13} />
-                      Add Card
+                      新增卡片
                     </button>
                   </div>
 
@@ -803,9 +812,10 @@ export function ReviewGateView({
                       <div className="row-between">
                         <div className="row">
                           <span className="mono" style={{ fontWeight: 700 }}>
-                            Card {String(idx + 1).padStart(2, '0')}
+                            卡片 {String(idx + 1).padStart(2, '0')}
                           </span>
                           <select
+                            aria-label={`卡片 ${idx + 1} 类型`}
                             className="select"
                             style={{ width: 110, padding: '4px 8px' }}
                             value={card.kind}
@@ -813,8 +823,8 @@ export function ReviewGateView({
                               updateCardField(idx, 'kind', e.target.value as CardKind)
                             }
                           >
-                            <option value="cover">cover</option>
-                            <option value="body">body</option>
+                            <option value="cover">{CARD_KIND_LABELS.cover}</option>
+                            <option value="body">{CARD_KIND_LABELS.body}</option>
                           </select>
                         </div>
                         <button
@@ -824,13 +834,13 @@ export function ReviewGateView({
                           type="button"
                         >
                           <Trash2 size={12} />
-                          Remove
+                          删除
                         </button>
                       </div>
 
                       <div className="grid-2" style={{ gap: 10 }}>
                         <div className="field">
-                          <label>Heading</label>
+                          <label>卡片标题</label>
                           <input
                             className="input"
                             value={card.heading}
@@ -838,10 +848,10 @@ export function ReviewGateView({
                           />
                         </div>
                         <div className="field">
-                          <label>Optional Local Image Path</label>
+                          <label>本地配图路径（选填）</label>
                           <input
                             className="input mono"
-                            placeholder="Optional photo / text-free illustration path"
+                            placeholder="选填实拍图或无字配图本地路径"
                             value={card.image_path ?? ''}
                             onChange={(e) =>
                               updateCardField(
@@ -856,7 +866,7 @@ export function ReviewGateView({
 
                       <div className="grid-2" style={{ gap: 10 }}>
                         <div className="field">
-                          <label>Bullets (one per line)</label>
+                          <label>要点列表（每行一条）</label>
                           <textarea
                             className="textarea"
                             style={{ minHeight: 72 }}
@@ -874,7 +884,7 @@ export function ReviewGateView({
                         </div>
                         <div className="stack" style={{ gap: 8 }}>
                           <div className="field">
-                            <label>Card Body</label>
+                            <label>卡片正文</label>
                             <input
                               className="input"
                               value={card.body}
@@ -882,7 +892,7 @@ export function ReviewGateView({
                             />
                           </div>
                           <div className="field">
-                            <label>Footer</label>
+                            <label>卡片页脚</label>
                             <input
                               className="input"
                               value={card.footer}

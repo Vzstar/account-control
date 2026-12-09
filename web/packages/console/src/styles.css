@@ -86,9 +86,8 @@ textarea {
 }
 
 .brand-kicker {
-  font-size: 10px;
-  letter-spacing: 0.12em;
-  text-transform: uppercase;
+  font-size: 11px;
+  letter-spacing: 0.06em;
   color: var(--ink-rail-muted);
   font-weight: 600;
 }
@@ -457,9 +456,8 @@ table {
 
 th {
   text-align: left;
-  font-size: 11px;
-  text-transform: uppercase;
-  letter-spacing: 0.05em;
+  font-size: 12px;
+  letter-spacing: 0.02em;
   color: var(--ink-muted);
   font-weight: 700;
   padding: 10px 12px;
@@ -670,7 +668,6 @@ tr:last-child td {
   font-size: 11px;
   color: var(--ink-muted);
   font-weight: 600;
-  text-transform: uppercase;
 }
 
 .metric-value {
