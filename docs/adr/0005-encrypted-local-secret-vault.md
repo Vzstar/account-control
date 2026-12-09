@@ -15,3 +15,4 @@ Even in a single-node local deployment, every `Channel Account`'s persisted brow
 
 - Runtime data directories and key material must be strictly gitignored from initial repository scaffold.
 - Exporting or migrating the local database to another machine requires explicitly transferring the master key out-of-band.
+- In third-party desktop client builds (see ADR-0006), the master key is generated automatically on first launch and stored in the OS credential manager (Windows Credential Manager / macOS Keychain) so end users never hand-edit `.env` files.

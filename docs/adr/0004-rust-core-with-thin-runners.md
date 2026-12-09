@@ -15,4 +15,5 @@ We will build the sole business backend in Rust (owning the domain model, durabl
 ## Consequences
 
 - Thin runners must remain strictly stateless and hold no business rules, retries, or persistence—all state transitions live in the Rust core.
-- The local machine requires installing the Rust toolchain (`rustup`/`cargo`) alongside existing Python (`uv`) and Node (`pnpm`) runtimes before implementation begins.
+- The local machine requires installing the Rust toolchain (`rustup`/`cargo`) alongside existing Python (`uv`) and Node (`pnpm`) runtimes during development.
+- For third-party desktop distribution (see ADR-0006), thin runners must be bundled as self-contained sidecars or consolidated into managed runtimes shipped with the Tauri installer rather than requiring end users to install Python or Node.

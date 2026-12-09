@@ -1,5 +1,5 @@
 ---
-status: accepted
+status: superseded by ADR-0006
 ---
 
 # Local-First Single-Node Architecture for 10–30 Channel Accounts
