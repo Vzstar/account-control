@@ -1,0 +1,12 @@
+{
+  "name": "account-control-web",
+  "private": true,
+  "version": "0.1.0",
+  "scripts": {
+    "build": "pnpm -r build",
+    "typecheck": "pnpm -r typecheck",
+    "test": "pnpm -r test",
+    "dev:console": "pnpm --filter @account-control/console dev",
+    "benchmark:spike3": "pnpm --filter @account-control/card-renderer benchmark:spike3"
+  }
+}
