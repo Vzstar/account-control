@@ -1,0 +1,42 @@
+services:
+  backend:
+    build:
+      context: .
+      dockerfile: docker/backend.Dockerfile
+    container_name: account-control-backend
+    restart: unless-stopped
+    shm_size: "1gb"
+    env_file:
+      - .env
+    environment:
+      ACCOUNT_CONTROL_BIND: "0.0.0.0:8787"
+      ACCOUNT_CONTROL_DATA_DIR: "/app/data"
+      CARD_RENDERER_CMD: "node /app/web/packages/card-renderer/dist/cli.js"
+      CARD_RENDERER_FONT_DIR: "/usr/share/fonts/opentype/noto"
+      XHS_BROWSER_RUNNER_CMD: "xhs-browser-runner"
+      XHS_RUNNER_CHROMIUM_PATH: "/usr/bin/chromium"
+      XHS_RUNNER_NO_SANDBOX: "1"
+      DISPLAY: ":99"
+    ports:
+      - "127.0.0.1:8787:8787"
+      - "127.0.0.1:6080:6080"
+    volumes:
+      - ./data:/app/data
+    healthcheck:
+      test: ["CMD", "curl", "-sf", "http://127.0.0.1:8787/api/v1/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 10s
+
+  console:
+    build:
+      context: .
+      dockerfile: docker/console.Dockerfile
+    container_name: account-control-console
+    restart: unless-stopped
+    depends_on:
+      backend:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:8080:80"

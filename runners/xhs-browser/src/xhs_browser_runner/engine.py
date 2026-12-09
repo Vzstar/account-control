@@ -85,6 +85,14 @@ def _resolve_playwright_launch_target() -> tuple[dict[str, Any], str | None, str
             if os.path.exists(path_str):
                 return {"channel": channel}, path_str, f"ready (system channel={channel})"
 
+    for linux_path in (
+        "/usr/bin/chromium",
+        "/usr/bin/chromium-browser",
+        "/usr/bin/google-chrome",
+    ):
+        if os.path.exists(linux_path):
+            return {"executable_path": linux_path}, linux_path, f"ready (system {linux_path})"
+
     return {}, default_path, "playwright installed but chromium binary missing (run `playwright install chromium`)"
 
 
@@ -184,10 +192,13 @@ async def open_browser_session(
 
     if engine == "playwright":
         target_kwargs, _, _ = _resolve_playwright_launch_target()
+        launch_args = ["--disable-blink-features=AutomationControlled"]
+        if os.environ.get("XHS_RUNNER_NO_SANDBOX") == "1":
+            launch_args.extend(["--no-sandbox", "--disable-dev-shm-usage"])
         async with async_playwright() as pw:
             launch_kwargs: dict[str, Any] = {
                 "headless": headless,
-                "args": ["--disable-blink-features=AutomationControlled"],
+                "args": launch_args,
                 **target_kwargs,
             }
             if proxy_dict is not None:
