@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/account-control-core"]
+members = ["crates/account-control-core", "crates/account-control-desktop"]
 resolver = "2"
 
 [workspace.package]

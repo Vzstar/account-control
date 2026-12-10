@@ -32,3 +32,7 @@ dist/
 # OS / IDE
 .DS_Store
 Thumbs.db
+
+# Staged Tauri desktop runtime payloads (portable Node, bundled sidecar, offline fonts)
+crates/account-control-desktop/resources/runtime/*
+!crates/account-control-desktop/resources/runtime/.gitkeep
