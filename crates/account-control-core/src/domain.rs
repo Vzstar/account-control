@@ -6,6 +6,155 @@ use std::str::FromStr;
 
 use crate::error::CoreError;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ExecutionBackend {
+    #[default]
+    BuiltinBrowser,
+    Adspower,
+    Bitbrowser,
+}
+
+impl ExecutionBackend {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::BuiltinBrowser => "builtin_browser",
+            Self::Adspower => "adspower",
+            Self::Bitbrowser => "bitbrowser",
+        }
+    }
+
+    pub fn is_external_antidetect(self) -> bool {
+        matches!(self, Self::Adspower | Self::Bitbrowser)
+    }
+}
+
+impl FromStr for ExecutionBackend {
+    type Err = CoreError;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "builtin_browser" => Ok(Self::BuiltinBrowser),
+            "adspower" => Ok(Self::Adspower),
+            "bitbrowser" => Ok(Self::Bitbrowser),
+            other => Err(CoreError::Validation(format!(
+                "unsupported execution_backend: {other}"
+            ))),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EnvironmentPreflightStatus {
+    Pass,
+    Warn,
+    Fail,
+}
+
+impl EnvironmentPreflightStatus {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Pass => "pass",
+            Self::Warn => "warn",
+            Self::Fail => "fail",
+        }
+    }
+}
+
+impl FromStr for EnvironmentPreflightStatus {
+    type Err = CoreError;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "pass" => Ok(Self::Pass),
+            "warn" => Ok(Self::Warn),
+            "fail" => Ok(Self::Fail),
+            other => Err(CoreError::Validation(format!(
+                "unknown environment_preflight_status: {other}"
+            ))),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PreflightSeverity {
+    Pass,
+    Warn,
+    Fail,
+}
+
+impl PreflightSeverity {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Pass => "pass",
+            Self::Warn => "warn",
+            Self::Fail => "fail",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AdapterPackStatus {
+    BundledBaseline,
+    Active,
+    RolledBack,
+}
+
+impl AdapterPackStatus {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::BundledBaseline => "bundled_baseline",
+            Self::Active => "active",
+            Self::RolledBack => "rolled_back",
+        }
+    }
+}
+
+impl FromStr for AdapterPackStatus {
+    type Err = CoreError;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "bundled_baseline" => Ok(Self::BundledBaseline),
+            "active" => Ok(Self::Active),
+            "rolled_back" => Ok(Self::RolledBack),
+            other => Err(CoreError::Validation(format!(
+                "unknown adapter_pack_status: {other}"
+            ))),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum SettingsMode {
+    #[default]
+    Simple,
+    Advanced,
+}
+
+impl SettingsMode {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Simple => "simple",
+            Self::Advanced => "advanced",
+        }
+    }
+}
+
+impl FromStr for SettingsMode {
+    type Err = CoreError;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "simple" => Ok(Self::Simple),
+            "advanced" => Ok(Self::Advanced),
+            other => Err(CoreError::Validation(format!(
+                "unknown settings_mode: {other}"
+            ))),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Platform {
@@ -375,6 +524,7 @@ pub enum RunnerErrorCode {
     SubmitAmbiguous,
     SelectorBroken,
     InvalidInput,
+    BrowserUnavailable,
 }
 
 impl RunnerErrorCode {
@@ -396,6 +546,7 @@ impl fmt::Display for RunnerErrorCode {
             Self::SubmitAmbiguous => "submit_ambiguous",
             Self::SelectorBroken => "selector_broken",
             Self::InvalidInput => "invalid_input",
+            Self::BrowserUnavailable => "browser_unavailable",
         };
         f.write_str(s)
     }
@@ -484,6 +635,167 @@ pub struct CreateProxyRequest {
     pub password: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EnvironmentPreflightCheck {
+    pub id: String,
+    pub label: String,
+    pub severity: PreflightSeverity,
+    pub passed: bool,
+    pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EnvironmentPreflightReport {
+    pub account_id: String,
+    pub execution_backend: ExecutionBackend,
+    pub status: EnvironmentPreflightStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observed_egress_ip: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observed_geo_country: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observed_geo_timezone: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub browser_timezone: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub browser_locale: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxy_latency_ms: Option<u64>,
+    #[serde(default)]
+    pub webrtc_ips: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub webdriver_detected: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fingerprint_hash: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub datacenter_ip: Option<bool>,
+    pub checks: Vec<EnvironmentPreflightCheck>,
+    pub checked_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EnvironmentPreflightProbeOutput {
+    pub proxy_reachable: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxy_error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxy_latency_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observed_egress_ip: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observed_geo_country: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observed_geo_timezone: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub datacenter_ip: Option<bool>,
+    #[serde(default)]
+    pub webrtc_ips: Vec<String>,
+    #[serde(default)]
+    pub webdriver_detected: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub browser_timezone: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub browser_locale: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fingerprint_hash: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdapterPackEndpoints {
+    pub home_path: String,
+    pub login_path: String,
+    pub publish_image_path: String,
+    pub draft_box_path: String,
+    pub user_info_api: String,
+    pub media_upload_api: String,
+    pub save_draft_api: String,
+    pub list_drafts_api: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdapterPackRequiredSelectors {
+    pub upload_input: Vec<String>,
+    pub title_input: Vec<String>,
+    pub body_editor: Vec<String>,
+    pub ai_disclosure: Vec<String>,
+    pub save_draft_button: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdapterPackOptionalSelectors {
+    pub hashtag_input: Vec<String>,
+    pub idempotency_input: Vec<String>,
+    pub uploaded_image_item: Vec<String>,
+    pub draft_saved_id: Vec<String>,
+    pub draft_item: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdapterPackChallengeSelectors {
+    pub captcha_required: Vec<String>,
+    pub account_risk: Vec<String>,
+    pub auth_expired: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdapterPackErrorSignatures {
+    pub captcha_url_markers: Vec<String>,
+    pub captcha_text_markers: Vec<String>,
+    pub captcha_api_codes: Vec<i64>,
+    pub risk_url_markers: Vec<String>,
+    pub risk_text_markers: Vec<String>,
+    pub risk_api_codes: Vec<i64>,
+    pub auth_url_markers: Vec<String>,
+    pub auth_text_markers: Vec<String>,
+    pub auth_api_codes: Vec<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdapterPack {
+    pub platform: Platform,
+    pub version: String,
+    pub min_core_version: String,
+    pub published_at: String,
+    pub endpoints: AdapterPackEndpoints,
+    pub required_selectors: AdapterPackRequiredSelectors,
+    pub optional_selectors: AdapterPackOptionalSelectors,
+    pub challenge_selectors: AdapterPackChallengeSelectors,
+    pub error_signatures: AdapterPackErrorSignatures,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SignedAdapterPackEnvelope {
+    pub key_id: String,
+    pub signature_base64: String,
+    pub payload: AdapterPack,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AdapterPackHistoryItem {
+    pub version: String,
+    pub status: AdapterPackStatus,
+    pub key_id: String,
+    pub signature_verified: bool,
+    pub activated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AdapterPackStateResponse {
+    pub platform: Platform,
+    pub active_version: String,
+    pub status: AdapterPackStatus,
+    pub bundled_baseline_version: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub previous_known_good_version: Option<String>,
+    pub consecutive_selector_broken: u32,
+    pub rollback_threshold: u32,
+    pub signature_verified: bool,
+    pub updated_at: DateTime<Utc>,
+    pub history: Vec<AdapterPackHistoryItem>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChannelAccount {
     pub id: String,
@@ -491,12 +803,22 @@ pub struct ChannelAccount {
     pub platform: Platform,
     pub display_name: String,
     pub status: ChannelAccountStatus,
+    #[serde(default)]
+    pub execution_backend: ExecutionBackend,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_profile_id: Option<String>,
     pub proxy_endpoint_id: Option<String>,
     pub is_dev_direct: bool,
     pub quarantine_reason: Option<String>,
     pub last_canary_at: Option<DateTime<Utc>>,
     pub last_canary_ok: Option<bool>,
     pub last_canary_details: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_preflight_at: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_preflight_status: Option<EnvironmentPreflightStatus>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_preflight_report: Option<EnvironmentPreflightReport>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -506,9 +828,23 @@ pub struct CreateChannelAccountRequest {
     pub persona_id: String,
     pub platform: Platform,
     pub display_name: String,
+    #[serde(default)]
+    pub execution_backend: ExecutionBackend,
+    #[serde(default)]
+    pub external_profile_id: Option<String>,
     pub proxy_endpoint_id: Option<String>,
     #[serde(default)]
     pub is_dev_direct: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct UpdateChannelAccountRequest {
+    pub display_name: Option<String>,
+    pub persona_id: Option<String>,
+    pub execution_backend: Option<ExecutionBackend>,
+    pub external_profile_id: Option<String>,
+    pub proxy_endpoint_id: Option<String>,
+    pub is_dev_direct: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -874,7 +1210,7 @@ pub struct SchedulerTickReport {
     pub deliveries_processed: usize,
 }
 
-// --- Thin Runner Wire Contracts (contracts/contracts.md Sections 2 & 3) ---
+// --- Unified Sidecar Wire Contracts (enforced by scripts/arch_lint.py & tests/invariants.rs) ---
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -883,6 +1219,7 @@ pub enum BrowserOperation {
     UploadAndSaveDraft,
     ReconcileDraft,
     OpenInteractiveSession,
+    EnvironmentPreflight,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -911,6 +1248,14 @@ pub struct BrowserRunnerRequest {
     pub operation: BrowserOperation,
     pub account_id: String,
     pub platform: Platform,
+    #[serde(default)]
+    pub execution_backend: ExecutionBackend,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_profile_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backend_api_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub browser_executable_path: Option<String>,
     pub engine: String,
     pub transport: String,
     pub base_url: String,
@@ -918,6 +1263,12 @@ pub struct BrowserRunnerRequest {
     pub storage_state: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub payload: Option<BrowserDraftPayload>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adapter_pack: Option<AdapterPack>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub egress_probe_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -948,7 +1299,124 @@ pub struct BrowserRunnerResponse {
     #[serde(default)]
     pub canary_checks: Option<CanaryChecks>,
     #[serde(default)]
+    pub preflight_probe: Option<EnvironmentPreflightProbeOutput>,
+    #[serde(default)]
     pub error: Option<BrowserRunnerError>,
+}
+
+// --- Settings & Vault Recovery Contracts ---
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AiRoleSettingsView {
+    pub base_url: String,
+    pub model: String,
+    pub has_api_key: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub api_key_masked: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct AiRoleSettingsInput {
+    pub base_url: String,
+    pub model: String,
+    #[serde(default)]
+    pub api_key: Option<String>,
+    #[serde(default)]
+    pub clear_api_key: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AppSettingsView {
+    pub settings_mode: SettingsMode,
+    pub simple_base_url: String,
+    pub simple_model: String,
+    pub simple_embedding_model: String,
+    pub simple_has_api_key: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub simple_api_key_masked: Option<String>,
+    pub canonical_writer: AiRoleSettingsView,
+    pub variant_adapter: AiRoleSettingsView,
+    pub embedding: AiRoleSettingsView,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub optional_image_gen: Option<AiRoleSettingsView>,
+    pub adspower_api_url: String,
+    pub bitbrowser_api_url: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub browser_executable_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub adapter_pack_manifest_url: Option<String>,
+    pub preflight_egress_probe_url: String,
+    pub env_override_active: bool,
+    pub env_override_fields: Vec<String>,
+    pub ai_configured: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct UpdateAppSettingsRequest {
+    pub settings_mode: SettingsMode,
+    pub simple_base_url: Option<String>,
+    pub simple_model: Option<String>,
+    pub simple_embedding_model: Option<String>,
+    pub simple_api_key: Option<String>,
+    #[serde(default)]
+    pub clear_simple_api_key: bool,
+    pub canonical_writer: Option<AiRoleSettingsInput>,
+    pub variant_adapter: Option<AiRoleSettingsInput>,
+    pub embedding: Option<AiRoleSettingsInput>,
+    pub optional_image_gen: Option<AiRoleSettingsInput>,
+    pub adspower_api_url: Option<String>,
+    pub bitbrowser_api_url: Option<String>,
+    pub browser_executable_path: Option<String>,
+    pub adapter_pack_manifest_url: Option<String>,
+    pub preflight_egress_probe_url: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct TestAiConnectionRequest {
+    pub base_url: Option<String>,
+    pub api_key: Option<String>,
+    pub model: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TestAiConnectionResponse {
+    pub ok: bool,
+    pub latency_ms: u64,
+    pub model: String,
+    pub message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error_code: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PreservedBusinessCounts {
+    pub personas: usize,
+    pub accounts: usize,
+    pub briefs: usize,
+    pub variants: usize,
+    pub renditions: usize,
+    pub deliveries: usize,
+    pub audit_events: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VaultRecoveryStatus {
+    pub recovery_required: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    pub preserved_counts: PreservedBusinessCounts,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CredentialResetRequest {
+    pub confirm: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CredentialResetResponse {
+    pub ok: bool,
+    pub message: String,
+    pub preserved_counts: PreservedBusinessCounts,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -2,27 +2,45 @@ use std::path::Path;
 
 use axum::extract::{Path as AxumPath, State};
 use axum::http::{header, HeaderValue, Method, StatusCode};
+use axum::middleware;
 use axum::response::IntoResponse;
 use axum::routing::{delete, get, patch, post};
 use axum::{Json, Router};
+use serde::Deserialize;
 use serde_json::{json, Value};
 use tower_http::cors::CorsLayer;
 
+use crate::auth::{auth_middleware, recovery_gate_middleware, AuthConfig};
 use crate::domain::{
-    AccountVariant, ApproveCanonicalRequest, ApproveVariantRequest, AuditEvent, Brief,
-    BriefDetailResponse, CanaryProbeResult, ChannelAccount, ComplianceRulesPayload,
-    CreateBriefRequest, CreateChannelAccountRequest, CreatePersonaRequest, CreateProxyRequest,
-    DraftDelivery, Persona, ProxyEndpoint, ReconcileDeliveryRequest, RejectVariantRequest,
-    SchedulerTickReport, UpdatePersonaRequest, UpdateVariantRequest,
+    AccountVariant, AdapterPackStateResponse, AppSettingsView, ApproveCanonicalRequest,
+    ApproveVariantRequest, AuditEvent, Brief, BriefDetailResponse, CanaryProbeResult,
+    ChannelAccount, ComplianceRulesPayload, CreateBriefRequest, CreateChannelAccountRequest,
+    CreatePersonaRequest, CreateProxyRequest, CredentialResetRequest, CredentialResetResponse,
+    DraftDelivery, EnvironmentPreflightReport, Persona, ProxyEndpoint, ReconcileDeliveryRequest,
+    RejectVariantRequest, SchedulerTickReport, SignedAdapterPackEnvelope, TestAiConnectionRequest,
+    TestAiConnectionResponse, UpdateAppSettingsRequest, UpdateChannelAccountRequest,
+    UpdatePersonaRequest, UpdateVariantRequest, VaultRecoveryStatus,
 };
 use crate::error::CoreError;
 use crate::orchestrator::Orchestrator;
 
+#[derive(Debug, Default, Deserialize)]
+struct CheckAdapterPackUpdateRequest {
+    manifest_url: Option<String>,
+}
+
 pub fn build_router(orchestrator: Orchestrator) -> Router {
+    build_router_with_auth(orchestrator, AuthConfig::Disabled)
+}
+
+pub fn build_router_with_auth(orchestrator: Orchestrator, auth: AuthConfig) -> Router {
     let cors = CorsLayer::new()
         .allow_origin([
             HeaderValue::from_static("http://localhost:5173"),
             HeaderValue::from_static("http://127.0.0.1:5173"),
+            HeaderValue::from_static("http://tauri.localhost"),
+            HeaderValue::from_static("https://tauri.localhost"),
+            HeaderValue::from_static("tauri://localhost"),
         ])
         .allow_methods([
             Method::GET,
@@ -34,9 +52,31 @@ pub fn build_router(orchestrator: Orchestrator) -> Router {
         ])
         .allow_headers([header::CONTENT_TYPE, header::ACCEPT, header::AUTHORIZATION]);
 
+    let store_for_gate = orchestrator.store.clone();
+
     Router::new()
-        // Health & Settings
+        // Health, Recovery, System Settings & Adapter Packs
         .route("/api/v1/health", get(get_health))
+        .route(
+            "/api/v1/system/recovery-status",
+            get(get_recovery_status),
+        )
+        .route(
+            "/api/v1/system/recovery/reset-credentials",
+            post(reset_credentials),
+        )
+        .route("/api/v1/settings", get(get_settings).put(put_settings))
+        .route("/api/v1/settings/test-ai", post(test_ai_connection))
+        .route("/api/v1/adapter-packs", get(get_adapter_packs))
+        .route(
+            "/api/v1/adapter-packs/check-update",
+            post(check_adapter_pack_update),
+        )
+        .route("/api/v1/adapter-packs/import", post(import_adapter_pack))
+        .route(
+            "/api/v1/adapter-packs/rollback",
+            post(rollback_adapter_pack),
+        )
         .route(
             "/api/v1/compliance-rules",
             get(get_compliance_rules).put(put_compliance_rules),
@@ -47,8 +87,13 @@ pub fn build_router(orchestrator: Orchestrator) -> Router {
         // Proxy Endpoints
         .route("/api/v1/proxies", get(list_proxies).post(create_proxy))
         .route("/api/v1/proxies/{id}", delete(delete_proxy))
-        // Channel Accounts, Quarantine & Canary
+        // Channel Accounts, Preflight, Quarantine & Canary
         .route("/api/v1/accounts", get(list_accounts).post(create_account))
+        .route("/api/v1/accounts/{id}", patch(update_account))
+        .route(
+            "/api/v1/accounts/{id}/preflight",
+            get(get_account_preflight).post(run_account_preflight),
+        )
         .route("/api/v1/accounts/{id}/session/login", post(login_account))
         .route(
             "/api/v1/accounts/{id}/quarantine/resolve",
@@ -75,15 +120,82 @@ pub fn build_router(orchestrator: Orchestrator) -> Router {
             "/api/v1/media/{rendition_id}/{filename}",
             get(serve_media_file),
         )
+        .layer(middleware::from_fn_with_state(
+            store_for_gate,
+            recovery_gate_middleware,
+        ))
+        .layer(middleware::from_fn_with_state(auth, auth_middleware))
         .layer(cors)
         .with_state(orchestrator)
 }
 
-async fn get_health() -> Json<Value> {
+async fn get_health(State(orch): State<Orchestrator>) -> Json<Value> {
     Json(json!({
         "status": "ok",
         "version": env!("CARGO_PKG_VERSION"),
+        "recovery_required": orch.store.is_recovery_required(),
     }))
+}
+
+async fn get_recovery_status(
+    State(orch): State<Orchestrator>,
+) -> Result<Json<VaultRecoveryStatus>, CoreError> {
+    Ok(Json(orch.get_recovery_status()?))
+}
+
+async fn reset_credentials(
+    State(orch): State<Orchestrator>,
+    Json(req): Json<CredentialResetRequest>,
+) -> Result<Json<CredentialResetResponse>, CoreError> {
+    Ok(Json(orch.reset_credentials(req)?))
+}
+
+async fn get_settings(
+    State(orch): State<Orchestrator>,
+) -> Result<Json<AppSettingsView>, CoreError> {
+    Ok(Json(orch.get_settings()?))
+}
+
+async fn put_settings(
+    State(orch): State<Orchestrator>,
+    Json(req): Json<UpdateAppSettingsRequest>,
+) -> Result<Json<AppSettingsView>, CoreError> {
+    Ok(Json(orch.update_settings(req)?))
+}
+
+async fn test_ai_connection(
+    State(orch): State<Orchestrator>,
+    body: Option<Json<TestAiConnectionRequest>>,
+) -> Json<TestAiConnectionResponse> {
+    let req = body.map(|b| b.0).unwrap_or_default();
+    Json(orch.test_ai_connection(req).await)
+}
+
+async fn get_adapter_packs(
+    State(orch): State<Orchestrator>,
+) -> Result<Json<AdapterPackStateResponse>, CoreError> {
+    Ok(Json(orch.get_adapter_pack_state()?))
+}
+
+async fn check_adapter_pack_update(
+    State(orch): State<Orchestrator>,
+    body: Option<Json<CheckAdapterPackUpdateRequest>>,
+) -> Result<Json<AdapterPackStateResponse>, CoreError> {
+    let manifest_url = body.and_then(|b| b.0.manifest_url);
+    Ok(Json(orch.check_adapter_pack_update(manifest_url).await?))
+}
+
+async fn import_adapter_pack(
+    State(orch): State<Orchestrator>,
+    Json(envelope): Json<SignedAdapterPackEnvelope>,
+) -> Result<Json<AdapterPackStateResponse>, CoreError> {
+    Ok(Json(orch.import_adapter_pack(envelope)?))
+}
+
+async fn rollback_adapter_pack(
+    State(orch): State<Orchestrator>,
+) -> Result<Json<AdapterPackStateResponse>, CoreError> {
+    Ok(Json(orch.rollback_adapter_pack()?))
 }
 
 async fn get_compliance_rules(State(orch): State<Orchestrator>) -> Result<Json<Value>, CoreError> {
@@ -154,6 +266,29 @@ async fn create_account(
 ) -> Result<(StatusCode, Json<ChannelAccount>), CoreError> {
     let account = orch.store.create_account(req, orch.clock.now())?;
     Ok((StatusCode::CREATED, Json(account)))
+}
+
+async fn update_account(
+    State(orch): State<Orchestrator>,
+    AxumPath(id): AxumPath<String>,
+    Json(req): Json<UpdateChannelAccountRequest>,
+) -> Result<Json<ChannelAccount>, CoreError> {
+    let account = orch.update_account(&id, req)?;
+    Ok(Json(account))
+}
+
+async fn get_account_preflight(
+    State(orch): State<Orchestrator>,
+    AxumPath(id): AxumPath<String>,
+) -> Result<Json<Option<EnvironmentPreflightReport>>, CoreError> {
+    Ok(Json(orch.get_account_preflight(&id)?))
+}
+
+async fn run_account_preflight(
+    State(orch): State<Orchestrator>,
+    AxumPath(id): AxumPath<String>,
+) -> Result<Json<EnvironmentPreflightReport>, CoreError> {
+    Ok(Json(orch.run_environment_preflight(&id).await?))
 }
 
 async fn login_account(
@@ -272,19 +407,31 @@ async fn serve_media_file(
     AxumPath((rendition_id, filename)): AxumPath<(String, String)>,
 ) -> Result<impl IntoResponse, CoreError> {
     if !is_safe_path_segment(&rendition_id) || !is_safe_path_segment(&filename) {
-        return Err(CoreError::Validation("invalid media path segment".to_string()));
+        return Err(CoreError::Validation(
+            "invalid media path segment".to_string(),
+        ));
     }
 
     let rendition = orch.store.get_rendition(&rendition_id)?;
-    let full_path = Path::new(&rendition.output_dir).join(&filename);
-    if !full_path.exists() || !full_path.is_file() {
-        return Err(CoreError::NotFound(format!(
-            "media file '{rendition_id}/{filename}' not found"
-        )));
+    let base_dir = tokio::fs::canonicalize(Path::new(&rendition.output_dir))
+        .await
+        .map_err(|_| {
+            CoreError::NotFound(format!(
+                "media directory for '{rendition_id}' not found"
+            ))
+        })?;
+    let candidate = base_dir.join(&filename);
+    let canon_file = tokio::fs::canonicalize(&candidate).await.map_err(|_| {
+        CoreError::NotFound(format!("media file '{rendition_id}/{filename}' not found"))
+    })?;
+    if !canon_file.starts_with(&base_dir) || !canon_file.is_file() {
+        return Err(CoreError::Validation(
+            "media file escapes rendition directory".to_string(),
+        ));
     }
 
-    let bytes = tokio::fs::read(&full_path).await?;
-    let content_type = match full_path
+    let bytes = tokio::fs::read(&canon_file).await?;
+    let content_type = match canon_file
         .extension()
         .and_then(|e| e.to_str())
         .map(|s| s.to_ascii_lowercase())

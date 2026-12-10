@@ -1,10 +1,15 @@
+pub mod adapter_pack;
 pub mod ai_router;
 pub mod api;
+pub mod auth;
 pub mod clock;
 pub mod domain;
 pub mod error;
 pub mod gates;
+pub mod keyring;
 pub mod orchestrator;
+pub mod preflight;
 pub mod runners;
+pub mod shutdown;
 pub mod store;
 pub mod vault;

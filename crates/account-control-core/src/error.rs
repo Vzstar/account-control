@@ -33,6 +33,12 @@ pub enum CoreError {
     #[error("runner error: {0}")]
     Runner(String),
 
+    #[error("unauthorized: {0}")]
+    Unauthorized(String),
+
+    #[error("credential reset required: {0}")]
+    RecoveryRequired(String),
+
     #[error("io error: {0}")]
     Io(String),
 }
@@ -55,6 +61,8 @@ impl CoreError {
             CoreError::Database(_) => (StatusCode::INTERNAL_SERVER_ERROR, "database_error"),
             CoreError::AiRouter(_) => (StatusCode::BAD_GATEWAY, "ai_router_error"),
             CoreError::Runner(_) => (StatusCode::BAD_GATEWAY, "runner_error"),
+            CoreError::Unauthorized(_) => (StatusCode::UNAUTHORIZED, "unauthorized"),
+            CoreError::RecoveryRequired(_) => (StatusCode::LOCKED, "credential_reset_required"),
             CoreError::Io(_) => (StatusCode::INTERNAL_SERVER_ERROR, "io_error"),
         }
     }

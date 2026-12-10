@@ -8,24 +8,33 @@ use serde_json::{json, Value};
 use tokio::sync::Semaphore;
 use uuid::Uuid;
 
+use crate::adapter_pack::{
+    AdapterPackManifestClient, AdapterPackVerifier, HttpAdapterPackManifestClient,
+};
 use crate::ai_router::{AiRouter, VariantGenerationInput};
 use crate::clock::Clock;
 use crate::domain::{
-    build_idempotency_key, AccountVariant, AccountVariantPayload, ApproveCanonicalRequest,
-    ApproveVariantRequest, Brief, BriefDetailResponse, BriefStatus, BrowserDraftPayload,
-    BrowserOperation, BrowserProxyConfig, BrowserRunnerRequest, CanaryProbeResult,
-    CardRenderRequest, ChannelAccount, ChannelAccountStatus, ComplianceGateReport,
-    CreateBriefRequest, DeduplicationGateReport, DraftDelivery, DraftDeliveryStatus, Persona,
+    build_idempotency_key, AccountVariant, AccountVariantPayload, AdapterPackStateResponse,
+    AppSettingsView, ApproveCanonicalRequest, ApproveVariantRequest, Brief, BriefDetailResponse,
+    BriefStatus, BrowserDraftPayload, BrowserOperation, BrowserProxyConfig, BrowserRunnerRequest,
+    CanaryProbeResult, CardRenderRequest, ChannelAccount, ChannelAccountStatus,
+    ComplianceGateReport, CreateBriefRequest, CredentialResetRequest, CredentialResetResponse,
+    DeduplicationGateReport, DraftDelivery, DraftDeliveryStatus, EnvironmentPreflightProbeOutput,
+    EnvironmentPreflightReport, EnvironmentPreflightStatus, ExecutionBackend, Persona,
     PlatformRendition, ReconcileDeliveryRequest, ReconcileResolution, ReconcileStatus,
-    RejectVariantRequest, RunnerErrorCode, SchedulerTickReport, UpdateVariantRequest,
-    VariantStatus,
+    RejectVariantRequest, RunnerErrorCode, SchedulerTickReport, SignedAdapterPackEnvelope,
+    TestAiConnectionRequest, TestAiConnectionResponse, UpdateAppSettingsRequest,
+    UpdateChannelAccountRequest, UpdateVariantRequest, VariantStatus, VaultRecoveryStatus,
 };
 use crate::error::CoreError;
 use crate::gates::{
     compute_phash_64, evaluate_compliance_gate, evaluate_deduplication_gate,
     variant_text_for_embedding, DeduplicationThresholds,
 };
+use crate::keyring::{reset_encrypted_credentials, KeyringStore};
+use crate::preflight::{evaluate_environment_preflight, EnvironmentPreflightInput};
 use crate::runners::{BrowserRunner, CardRenderer};
+use crate::shutdown::ShutdownCoordinator;
 use crate::store::Store;
 
 const MAX_GATE_RETRIES: u32 = 2;
@@ -46,13 +55,15 @@ pub struct OrchestratorConfig {
     pub dedup_thresholds: DeduplicationThresholds,
     pub alert_webhook_url: Option<String>,
     pub worker_id: String,
+    pub preflight_validity_hours: i64,
+    pub enforce_preflight_before_exec: bool,
 }
 
 impl OrchestratorConfig {
     pub fn from_env(data_dir: &Path) -> Self {
         Self {
             media_root_dir: data_dir.join("media"),
-            browser_engine: env_str("XHS_BROWSER_ENGINE", "camoufox"),
+            browser_engine: env_str("XHS_BROWSER_ENGINE", "playwright"),
             browser_transport: env_str("XHS_BROWSER_TRANSPORT", "dom"),
             creator_base_url: env_str("XHS_CREATOR_BASE_URL", "https://creator.xiaohongshu.com"),
             max_concurrent_browsers: env_usize("MAX_CONCURRENT_BROWSERS", 2),
@@ -70,6 +81,8 @@ impl OrchestratorConfig {
                 .ok()
                 .filter(|s| !s.trim().is_empty()),
             worker_id: format!("worker-{}", Uuid::new_v4()),
+            preflight_validity_hours: env_i64("PREFLIGHT_VALIDITY_HOURS", 24),
+            enforce_preflight_before_exec: true,
         }
     }
 }
@@ -117,6 +130,10 @@ pub struct Orchestrator {
     pub card_renderer: Arc<dyn CardRenderer>,
     pub clock: Arc<dyn Clock>,
     pub config: OrchestratorConfig,
+    pub adapter_verifier: Arc<AdapterPackVerifier>,
+    pub manifest_client: Arc<dyn AdapterPackManifestClient>,
+    pub keyring: Option<Arc<dyn KeyringStore>>,
+    pub shutdown: ShutdownCoordinator,
     browser_semaphore: Arc<Semaphore>,
     webhook_client: Client,
 }
@@ -142,9 +159,33 @@ impl Orchestrator {
             card_renderer,
             clock,
             config,
+            adapter_verifier: Arc::new(AdapterPackVerifier::default()),
+            manifest_client: Arc::new(HttpAdapterPackManifestClient::default()),
+            keyring: None,
+            shutdown: ShutdownCoordinator::new(),
             browser_semaphore: Arc::new(Semaphore::new(concurrency)),
             webhook_client,
         }
+    }
+
+    pub fn with_adapter_verifier(mut self, verifier: Arc<AdapterPackVerifier>) -> Self {
+        self.adapter_verifier = verifier;
+        self
+    }
+
+    pub fn with_manifest_client(mut self, client: Arc<dyn AdapterPackManifestClient>) -> Self {
+        self.manifest_client = client;
+        self
+    }
+
+    pub fn with_keyring(mut self, keyring: Arc<dyn KeyringStore>) -> Self {
+        self.keyring = Some(keyring);
+        self
+    }
+
+    pub fn with_shutdown(mut self, shutdown: ShutdownCoordinator) -> Self {
+        self.shutdown = shutdown;
+        self
     }
 
     pub fn startup_recover(&self) -> Result<usize, CoreError> {
@@ -172,24 +213,170 @@ impl Orchestrator {
         Ok(recovered.len())
     }
 
-    // --- Account Session, Quarantine & Canary ---
+    // --- Account Management, Environment Preflight, Session, Quarantine & Canary ---
+
+    pub fn update_account(
+        &self,
+        account_id: &str,
+        req: UpdateChannelAccountRequest,
+    ) -> Result<ChannelAccount, CoreError> {
+        let now = self.clock.now();
+        let updated = self.store.update_account(account_id, req, now)?;
+        self.store.record_audit_event(
+            "account_updated",
+            "channel_account",
+            account_id,
+            Some(account_id),
+            "info",
+            &format!(
+                "Channel account '{}' updated (backend={})",
+                updated.display_name,
+                updated.execution_backend.as_str()
+            ),
+            json!({
+                "execution_backend": updated.execution_backend.as_str(),
+                "external_profile_id": updated.external_profile_id,
+                "proxy_endpoint_id": updated.proxy_endpoint_id,
+                "is_dev_direct": updated.is_dev_direct,
+            }),
+            now,
+        )?;
+        Ok(updated)
+    }
+
+    pub fn get_account_preflight(
+        &self,
+        account_id: &str,
+    ) -> Result<Option<EnvironmentPreflightReport>, CoreError> {
+        let account = self.store.get_account(account_id)?;
+        Ok(account.last_preflight_report)
+    }
+
+    pub async fn run_environment_preflight(
+        &self,
+        account_id: &str,
+    ) -> Result<EnvironmentPreflightReport, CoreError> {
+        let _in_flight = self
+            .shutdown
+            .try_enter_in_flight()
+            .ok_or_else(|| CoreError::Conflict("应用正在退出，已停止新的环境预检任务".to_string()))?;
+
+        let account = self.store.get_account(account_id)?;
+        let req = self.build_browser_request(&account, BrowserOperation::EnvironmentPreflight, None)?;
+
+        let _permit = self
+            .browser_semaphore
+            .acquire()
+            .await
+            .map_err(|e| CoreError::Runner(format!("semaphore closed: {e}")))?;
+        let resp = self.browser_runner.execute(req).await?;
+        let now = self.clock.now();
+
+        let probe = if let Some(p) = resp.preflight_probe {
+            p
+        } else if !resp.ok {
+            if let Some(ref err) = resp.error {
+                if err.code == RunnerErrorCode::BrowserUnavailable {
+                    return Err(CoreError::Runner(format!(
+                        "browser_unavailable: {}",
+                        err.message
+                    )));
+                }
+            }
+            EnvironmentPreflightProbeOutput {
+                proxy_reachable: false,
+                proxy_error: resp
+                    .error
+                    .as_ref()
+                    .map(|e| format!("{}: {}", e.code, e.message))
+                    .or_else(|| Some("环境预检未返回有效探针结果".to_string())),
+                ..Default::default()
+            }
+        } else {
+            EnvironmentPreflightProbeOutput {
+                proxy_reachable: true,
+                ..Default::default()
+            }
+        };
+
+        let siblings = self.store.list_sibling_preflight_snapshots(account_id)?;
+        let report = evaluate_environment_preflight(EnvironmentPreflightInput {
+            account: &account,
+            probe: &probe,
+            sibling_accounts: &siblings,
+            checked_at: now,
+        });
+
+        self.store.save_account_preflight(account_id, &report)?;
+        self.store.record_audit_event(
+            "environment_preflight_completed",
+            "channel_account",
+            account_id,
+            Some(account_id),
+            match report.status {
+                EnvironmentPreflightStatus::Pass => "info",
+                EnvironmentPreflightStatus::Warn => "warning",
+                EnvironmentPreflightStatus::Fail => "error",
+            },
+            &format!(
+                "Environment preflight for '{}' finished with status '{}'",
+                account.display_name,
+                report.status.as_str()
+            ),
+            json!({
+                "status": report.status.as_str(),
+                "execution_backend": report.execution_backend.as_str(),
+                "observed_egress_ip": report.observed_egress_ip,
+                "checks": report.checks,
+            }),
+            now,
+        )?;
+
+        Ok(report)
+    }
+
+    async fn ensure_preflight_ready(&self, account: &ChannelAccount) -> Result<(), CoreError> {
+        if account.last_preflight_status == Some(EnvironmentPreflightStatus::Fail) {
+            return Err(CoreError::Validation(format!(
+                "账号「{}」最近一次环境预检未通过（fail），请先修复阻断项并重新执行环境预检",
+                account.display_name
+            )));
+        }
+
+        if !self.config.enforce_preflight_before_exec {
+            return Ok(());
+        }
+
+        let now = self.clock.now();
+        let validity = Duration::hours(self.config.preflight_validity_hours.max(1));
+        let needs_refresh = match account.last_preflight_at {
+            None => true,
+            Some(ts) => now - ts >= validity,
+        };
+
+        if needs_refresh {
+            let report = self.run_environment_preflight(&account.id).await?;
+            if report.status == EnvironmentPreflightStatus::Fail {
+                return Err(CoreError::Validation(format!(
+                    "账号「{}」环境预检阻断执行（fail），请检查预检报告中的失败项",
+                    account.display_name
+                )));
+            }
+        }
+
+        Ok(())
+    }
 
     pub async fn login_account(&self, account_id: &str) -> Result<ChannelAccount, CoreError> {
-        let account = self.store.get_account(account_id)?;
-        let proxy = self.resolve_browser_proxy(&account)?;
-        let existing_state = self.store.get_account_storage_state(account_id)?;
+        let _in_flight = self
+            .shutdown
+            .try_enter_in_flight()
+            .ok_or_else(|| CoreError::Conflict("应用正在退出，已停止新的登录任务".to_string()))?;
 
-        let req = BrowserRunnerRequest {
-            operation: BrowserOperation::OpenInteractiveSession,
-            account_id: account.id.clone(),
-            platform: account.platform,
-            engine: self.config.browser_engine.clone(),
-            transport: self.config.browser_transport.clone(),
-            base_url: self.config.creator_base_url.clone(),
-            proxy,
-            storage_state: existing_state,
-            payload: None,
-        };
+        let account = self.store.get_account(account_id)?;
+        self.ensure_preflight_ready(&account).await?;
+        let req =
+            self.build_browser_request(&account, BrowserOperation::OpenInteractiveSession, None)?;
 
         let _permit = self
             .browser_semaphore
@@ -218,10 +405,7 @@ impl Orchestrator {
             return Err(CoreError::Runner(err_msg));
         }
 
-        if let Some(state) = resp.updated_storage_state {
-            self.store
-                .save_account_storage_state(account_id, &state, now)?;
-        }
+        self.maybe_save_storage_state(&account, resp.updated_storage_state, now)?;
 
         self.store.transition_account_status(
             account_id,
@@ -250,6 +434,11 @@ impl Orchestrator {
     }
 
     pub async fn resolve_quarantine(&self, account_id: &str) -> Result<ChannelAccount, CoreError> {
+        let _in_flight = self
+            .shutdown
+            .try_enter_in_flight()
+            .ok_or_else(|| CoreError::Conflict("应用正在退出，已停止新的解封任务".to_string()))?;
+
         let account = self.store.get_account(account_id)?;
         if account.status != ChannelAccountStatus::Quarantined {
             return Err(CoreError::InvalidTransition(format!(
@@ -258,19 +447,8 @@ impl Orchestrator {
             )));
         }
 
-        let proxy = self.resolve_browser_proxy(&account)?;
-        let existing_state = self.store.get_account_storage_state(account_id)?;
-        let req = BrowserRunnerRequest {
-            operation: BrowserOperation::OpenInteractiveSession,
-            account_id: account.id.clone(),
-            platform: account.platform,
-            engine: self.config.browser_engine.clone(),
-            transport: self.config.browser_transport.clone(),
-            base_url: self.config.creator_base_url.clone(),
-            proxy,
-            storage_state: existing_state,
-            payload: None,
-        };
+        let req =
+            self.build_browser_request(&account, BrowserOperation::OpenInteractiveSession, None)?;
 
         let _permit = self
             .browser_semaphore
@@ -289,10 +467,7 @@ impl Orchestrator {
             return Err(CoreError::Runner(err_msg));
         }
 
-        if let Some(state) = resp.updated_storage_state {
-            self.store
-                .save_account_storage_state(account_id, &state, now)?;
-        }
+        self.maybe_save_storage_state(&account, resp.updated_storage_state, now)?;
 
         self.store.transition_account_status(
             account_id,
@@ -324,21 +499,13 @@ impl Orchestrator {
     }
 
     pub async fn run_canary_probe(&self, account_id: &str) -> Result<CanaryProbeResult, CoreError> {
-        let account = self.store.get_account(account_id)?;
-        let proxy = self.resolve_browser_proxy(&account)?;
-        let storage_state = self.store.get_account_storage_state(account_id)?;
+        let _in_flight = self
+            .shutdown
+            .try_enter_in_flight()
+            .ok_or_else(|| CoreError::Conflict("应用正在退出，已停止新的金丝雀探针任务".to_string()))?;
 
-        let req = BrowserRunnerRequest {
-            operation: BrowserOperation::VerifySession,
-            account_id: account.id.clone(),
-            platform: account.platform,
-            engine: self.config.browser_engine.clone(),
-            transport: self.config.browser_transport.clone(),
-            base_url: self.config.creator_base_url.clone(),
-            proxy,
-            storage_state,
-            payload: None,
-        };
+        let account = self.store.get_account(account_id)?;
+        let req = self.build_browser_request(&account, BrowserOperation::VerifySession, None)?;
 
         let _permit = self
             .browser_semaphore
@@ -348,10 +515,7 @@ impl Orchestrator {
         let resp = self.browser_runner.execute(req).await?;
         let now = self.clock.now();
 
-        if let Some(state) = resp.updated_storage_state {
-            self.store
-                .save_account_storage_state(account_id, &state, now)?;
-        }
+        self.maybe_save_storage_state(&account, resp.updated_storage_state, now)?;
 
         let checks_passed = resp.ok
             && resp
@@ -360,6 +524,7 @@ impl Orchestrator {
                 .is_none_or(|c| c.session_valid && c.dom_selectors_ok && c.api_reachable);
 
         if checks_passed {
+            let _ = self.store.record_adapter_pack_canary_outcome(false, now)?;
             let details = resp
                 .canary_checks
                 .as_ref()
@@ -400,6 +565,41 @@ impl Orchestrator {
             .store
             .record_canary_result(account_id, false, &detail_msg, now)?;
 
+        if err_code == Some(RunnerErrorCode::SelectorBroken) {
+            if let Some((from_ver, to_ver)) =
+                self.store.record_adapter_pack_canary_outcome(true, now)?
+            {
+                let rollback_msg = format!(
+                    "连续选择器失效达到阈值，已自动将适配器规则包从 {from_ver} 回滚至 {to_ver}"
+                );
+                self.store.record_audit_event(
+                    "adapter_pack_auto_rolled_back",
+                    "adapter_pack",
+                    &from_ver,
+                    Some(account_id),
+                    "warning",
+                    &rollback_msg,
+                    json!({
+                        "from_version": from_ver,
+                        "to_version": to_ver,
+                        "trigger_account_id": account_id,
+                    }),
+                    now,
+                )?;
+                self.dispatch_webhook(
+                    "AdapterPackAutoRolledBack",
+                    Some(account_id),
+                    &from_ver,
+                    &rollback_msg,
+                    json!({
+                        "from_version": from_ver,
+                        "to_version": to_ver,
+                    }),
+                )
+                .await;
+            }
+        }
+
         if err_code.is_some_and(RunnerErrorCode::triggers_quarantine)
             || resp
                 .canary_checks
@@ -439,6 +639,237 @@ impl Orchestrator {
             status: updated.status,
             canary_checks: resp.canary_checks,
             message: Some(detail_msg),
+        })
+    }
+
+    // --- System Settings, Adapter Packs & Vault Recovery ---
+
+    pub fn get_settings(&self) -> Result<AppSettingsView, CoreError> {
+        self.ai_router.build_settings_view(&self.store)
+    }
+
+    pub fn update_settings(
+        &self,
+        req: UpdateAppSettingsRequest,
+    ) -> Result<AppSettingsView, CoreError> {
+        let (mut stored, mut secrets) = self.store.load_app_settings()?;
+        stored.settings_mode = req.settings_mode;
+
+        if let Some(url) = req.simple_base_url {
+            stored.simple_base_url = url.trim().to_string();
+        }
+        if let Some(model) = req.simple_model {
+            stored.simple_model = model.trim().to_string();
+        }
+        if let Some(emb_model) = req.simple_embedding_model {
+            stored.simple_embedding_model = emb_model.trim().to_string();
+        }
+        if req.clear_simple_api_key {
+            secrets.simple_api_key = None;
+        } else if let Some(key) = req.simple_api_key {
+            let trimmed = key.trim().to_string();
+            if !trimmed.is_empty() {
+                secrets.simple_api_key = Some(trimmed);
+            }
+        }
+
+        if let Some(cw) = req.canonical_writer {
+            stored.canonical_base_url = cw.base_url.trim().to_string();
+            stored.canonical_model = cw.model.trim().to_string();
+            if cw.clear_api_key {
+                secrets.canonical_api_key = None;
+            } else if let Some(k) = cw.api_key.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
+                secrets.canonical_api_key = Some(k);
+            }
+        }
+        if let Some(va) = req.variant_adapter {
+            stored.variant_base_url = va.base_url.trim().to_string();
+            stored.variant_model = va.model.trim().to_string();
+            if va.clear_api_key {
+                secrets.variant_api_key = None;
+            } else if let Some(k) = va.api_key.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
+                secrets.variant_api_key = Some(k);
+            }
+        }
+        if let Some(emb) = req.embedding {
+            stored.embedding_base_url = emb.base_url.trim().to_string();
+            stored.embedding_model = emb.model.trim().to_string();
+            if emb.clear_api_key {
+                secrets.embedding_api_key = None;
+            } else if let Some(k) = emb.api_key.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
+                secrets.embedding_api_key = Some(k);
+            }
+        }
+        if let Some(img) = req.optional_image_gen {
+            let url = img.base_url.trim().to_string();
+            let model = img.model.trim().to_string();
+            stored.image_base_url = if url.is_empty() { None } else { Some(url) };
+            stored.image_model = if model.is_empty() { None } else { Some(model) };
+            if img.clear_api_key {
+                secrets.image_api_key = None;
+            } else if let Some(k) = img.api_key.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
+                secrets.image_api_key = Some(k);
+            }
+        }
+
+        if let Some(url) = req.adspower_api_url {
+            let trimmed = url.trim().to_string();
+            if !trimmed.is_empty() {
+                stored.adspower_api_url = trimmed;
+            }
+        }
+        if let Some(url) = req.bitbrowser_api_url {
+            let trimmed = url.trim().to_string();
+            if !trimmed.is_empty() {
+                stored.bitbrowser_api_url = trimmed;
+            }
+        }
+        if let Some(path) = req.browser_executable_path {
+            let trimmed = path.trim().to_string();
+            stored.browser_executable_path = if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed)
+            };
+        }
+        if let Some(url) = req.adapter_pack_manifest_url {
+            let trimmed = url.trim().to_string();
+            stored.adapter_pack_manifest_url = if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed)
+            };
+        }
+        if let Some(url) = req.preflight_egress_probe_url {
+            let trimmed = url.trim().to_string();
+            if !trimmed.is_empty() {
+                stored.preflight_egress_probe_url = trimmed;
+            }
+        }
+
+        let now = self.clock.now();
+        self.store.save_app_settings(&stored, &secrets, now)?;
+        self.store.record_audit_event(
+            "app_settings_updated",
+            "system",
+            "app_settings",
+            None,
+            "info",
+            &format!("System settings updated (mode={})", stored.settings_mode.as_str()),
+            json!({
+                "settings_mode": stored.settings_mode.as_str(),
+                "adspower_api_url": stored.adspower_api_url,
+                "bitbrowser_api_url": stored.bitbrowser_api_url,
+            }),
+            now,
+        )?;
+        self.ai_router.build_settings_view(&self.store)
+    }
+
+    pub async fn test_ai_connection(
+        &self,
+        req: TestAiConnectionRequest,
+    ) -> TestAiConnectionResponse {
+        self.ai_router.test_connectivity(req, &self.store).await
+    }
+
+    pub fn get_adapter_pack_state(&self) -> Result<AdapterPackStateResponse, CoreError> {
+        self.store.get_adapter_pack_state()
+    }
+
+    pub async fn check_adapter_pack_update(
+        &self,
+        manifest_url_override: Option<String>,
+    ) -> Result<AdapterPackStateResponse, CoreError> {
+        let (stored, _) = self.store.load_app_settings()?;
+        let url = manifest_url_override
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .or(stored.adapter_pack_manifest_url)
+            .ok_or_else(|| {
+                CoreError::Validation(
+                    "尚未配置规则包更新源 URL，请先在「系统设置」中填写或直接本地导入签名规则包"
+                        .to_string(),
+                )
+            })?;
+
+        let envelope = self.manifest_client.fetch_latest(&url).await?;
+        self.import_adapter_pack(envelope)
+    }
+
+    pub fn import_adapter_pack(
+        &self,
+        envelope: SignedAdapterPackEnvelope,
+    ) -> Result<AdapterPackStateResponse, CoreError> {
+        self.adapter_verifier.verify_envelope(&envelope)?;
+        let now = self.clock.now();
+        let state = self.store.activate_adapter_pack(&envelope, now)?;
+        self.store.record_audit_event(
+            "adapter_pack_activated",
+            "adapter_pack",
+            &envelope.payload.version,
+            None,
+            "info",
+            &format!(
+                "Activated verified AdapterPack v{} (key_id={})",
+                envelope.payload.version, envelope.key_id
+            ),
+            json!({
+                "version": envelope.payload.version,
+                "key_id": envelope.key_id,
+                "platform": envelope.payload.platform.as_str(),
+            }),
+            now,
+        )?;
+        Ok(state)
+    }
+
+    pub fn rollback_adapter_pack(&self) -> Result<AdapterPackStateResponse, CoreError> {
+        let now = self.clock.now();
+        let (from_ver, to_ver, state) = self.store.rollback_adapter_pack(now)?;
+        self.store.record_audit_event(
+            "adapter_pack_manual_rolled_back",
+            "adapter_pack",
+            &from_ver,
+            None,
+            "warning",
+            &format!("Operator manually rolled back AdapterPack from {from_ver} to {to_ver}"),
+            json!({
+                "from_version": from_ver,
+                "to_version": to_ver,
+            }),
+            now,
+        )?;
+        Ok(state)
+    }
+
+    pub fn get_recovery_status(&self) -> Result<VaultRecoveryStatus, CoreError> {
+        Ok(VaultRecoveryStatus {
+            recovery_required: self.store.is_recovery_required(),
+            reason: self.store.recovery_reason(),
+            preserved_counts: self.store.count_preserved_business_records()?,
+        })
+    }
+
+    pub fn reset_credentials(
+        &self,
+        req: CredentialResetRequest,
+    ) -> Result<CredentialResetResponse, CoreError> {
+        if !req.confirm {
+            return Err(CoreError::Validation(
+                "必须显式确认（confirm: true）才能重置加密凭据".to_string(),
+            ));
+        }
+        let keyring = self.keyring.as_deref().ok_or_else(|| {
+            CoreError::Config("当前运行模式未挂载系统凭证库，无法执行在线重置".to_string())
+        })?;
+        let preserved_counts =
+            reset_encrypted_credentials(&self.store, keyring, self.clock.now())?;
+        Ok(CredentialResetResponse {
+            ok: true,
+            message: "已重置主密钥并清除无法解密的旧凭据，全部业务数据与历史记录已完整保留"
+                .to_string(),
+            preserved_counts,
         })
     }
 
@@ -965,6 +1396,14 @@ impl Orchestrator {
     // --- Scheduler, Delivery Execution & Reconciliation ---
 
     pub async fn scheduler_tick(&self) -> Result<SchedulerTickReport, CoreError> {
+        if self.shutdown.is_shutting_down() {
+            return Ok(SchedulerTickReport {
+                recovered_count: 0,
+                reconciled_count: 0,
+                canaries_run: 0,
+                deliveries_processed: 0,
+            });
+        }
         let now = self.clock.now();
 
         // 1. Recover any expired in-flight leases (crashed worker / hung process).
@@ -1161,11 +1600,20 @@ impl Orchestrator {
     }
 
     async fn execute_leased_delivery(&self, delivery: DraftDelivery) -> Result<(), CoreError> {
-        let _permit = self
-            .browser_semaphore
-            .acquire()
-            .await
-            .map_err(|e| CoreError::Runner(format!("semaphore closed: {e}")))?;
+        let Some(_in_flight) = self.shutdown.try_enter_in_flight() else {
+            let _ = self.store.transition_delivery(
+                &delivery.id,
+                DraftDeliveryStatus::Scheduled,
+                None,
+                false,
+                false,
+                Some("service shutting down; delivery returned to queue".to_string()),
+                None,
+                true,
+                self.clock.now(),
+            );
+            return Ok(());
+        };
 
         let account = self.store.get_account(&delivery.account_id)?;
         if account.status != ChannelAccountStatus::Active {
@@ -1183,10 +1631,60 @@ impl Orchestrator {
             return Ok(());
         }
 
-        let proxy = self.resolve_browser_proxy(&account)?;
-        let storage_state = self.store.get_account_storage_state(&account.id)?;
+        if let Err(preflight_err) = self.ensure_preflight_ready(&account).await {
+            let now = self.clock.now();
+            self.store.transition_delivery(
+                &delivery.id,
+                DraftDeliveryStatus::Scheduled,
+                None,
+                false,
+                false,
+                Some(preflight_err.to_string()),
+                None,
+                true,
+                now,
+            )?;
+            self.store.record_audit_event(
+                "delivery_blocked_by_preflight",
+                "draft_delivery",
+                &delivery.id,
+                Some(&account.id),
+                "error",
+                &preflight_err.to_string(),
+                json!({ "idempotency_key": delivery.idempotency_key }),
+                now,
+            )?;
+            return Ok(());
+        }
+
+        let _permit = self
+            .browser_semaphore
+            .acquire()
+            .await
+            .map_err(|e| CoreError::Runner(format!("semaphore closed: {e}")))?;
+
+        let account = self.store.get_account(&delivery.account_id)?;
         let variant = self.store.get_variant(&delivery.variant_id)?;
         let rendition = self.store.get_rendition(&delivery.rendition_id)?;
+
+        let image_paths: Vec<String> = rendition
+            .rendered_files
+            .iter()
+            .map(|f| f.path.clone())
+            .collect();
+
+        let req = self.build_browser_request(
+            &account,
+            BrowserOperation::UploadAndSaveDraft,
+            Some(BrowserDraftPayload {
+                idempotency_key: delivery.idempotency_key.clone(),
+                title: variant.title.clone(),
+                body: variant.body.clone(),
+                hashtags: variant.hashtags.clone(),
+                image_paths,
+                ai_disclosure_enabled: rendition.ai_disclosure_enabled,
+            }),
+        )?;
 
         // Persist `uploading` then `submitting` BEFORE invoking the browser runner so an
         // abrupt `kill -9` during `upload_and_save_draft` always recovers to `ambiguous`.
@@ -1212,31 +1710,6 @@ impl Orchestrator {
             false,
             self.clock.now(),
         )?;
-
-        let image_paths: Vec<String> = rendition
-            .rendered_files
-            .iter()
-            .map(|f| f.path.clone())
-            .collect();
-
-        let req = BrowserRunnerRequest {
-            operation: BrowserOperation::UploadAndSaveDraft,
-            account_id: account.id.clone(),
-            platform: account.platform,
-            engine: self.config.browser_engine.clone(),
-            transport: self.config.browser_transport.clone(),
-            base_url: self.config.creator_base_url.clone(),
-            proxy,
-            storage_state,
-            payload: Some(BrowserDraftPayload {
-                idempotency_key: delivery.idempotency_key.clone(),
-                title: variant.title.clone(),
-                body: variant.body.clone(),
-                hashtags: variant.hashtags.clone(),
-                image_paths,
-                ai_disclosure_enabled: rendition.ai_disclosure_enabled,
-            }),
-        };
 
         let runner_res = self.browser_runner.execute(req).await;
         let now = self.clock.now();
@@ -1270,10 +1743,7 @@ impl Orchestrator {
             }
         };
 
-        if let Some(state) = resp.updated_storage_state {
-            self.store
-                .save_account_storage_state(&account.id, &state, now)?;
-        }
+        self.maybe_save_storage_state(&account, resp.updated_storage_state, now)?;
 
         if resp.ok {
             let remote_id = resp
@@ -1461,6 +1931,33 @@ impl Orchestrator {
                     now,
                 )?;
             }
+            RunnerErrorCode::BrowserUnavailable => {
+                let msg = format!(
+                    "browser_unavailable: {}（请安装 Chrome/Edge 或切换至 AdsPower / 比特浏览器执行后端）",
+                    err.message
+                );
+                self.store.transition_delivery(
+                    &delivery.id,
+                    DraftDeliveryStatus::Scheduled,
+                    None,
+                    false,
+                    false,
+                    Some(msg.clone()),
+                    Some(now + Duration::minutes(5)),
+                    true,
+                    now,
+                )?;
+                self.store.record_audit_event(
+                    "browser_unavailable",
+                    "draft_delivery",
+                    &delivery.id,
+                    Some(&account.id),
+                    "error",
+                    &msg,
+                    json!({ "error_code": "browser_unavailable" }),
+                    now,
+                )?;
+            }
         }
 
         Ok(())
@@ -1470,6 +1967,11 @@ impl Orchestrator {
         &self,
         delivery: &DraftDelivery,
     ) -> Result<DraftDelivery, CoreError> {
+        let _in_flight = self
+            .shutdown
+            .try_enter_in_flight()
+            .ok_or_else(|| CoreError::Conflict("应用正在退出，已暂停对账任务".to_string()))?;
+
         let _permit = self
             .browser_semaphore
             .acquire()
@@ -1477,21 +1979,13 @@ impl Orchestrator {
             .map_err(|e| CoreError::Runner(format!("semaphore closed: {e}")))?;
 
         let account = self.store.get_account(&delivery.account_id)?;
-        let proxy = self.resolve_browser_proxy(&account)?;
-        let storage_state = self.store.get_account_storage_state(&account.id)?;
         let variant = self.store.get_variant(&delivery.variant_id)?;
         let rendition = self.store.get_rendition(&delivery.rendition_id)?;
 
-        let req = BrowserRunnerRequest {
-            operation: BrowserOperation::ReconcileDraft,
-            account_id: account.id.clone(),
-            platform: account.platform,
-            engine: self.config.browser_engine.clone(),
-            transport: self.config.browser_transport.clone(),
-            base_url: self.config.creator_base_url.clone(),
-            proxy,
-            storage_state,
-            payload: Some(BrowserDraftPayload {
+        let req = self.build_browser_request(
+            &account,
+            BrowserOperation::ReconcileDraft,
+            Some(BrowserDraftPayload {
                 idempotency_key: delivery.idempotency_key.clone(),
                 title: variant.title.clone(),
                 body: variant.body.clone(),
@@ -1503,17 +1997,13 @@ impl Orchestrator {
                     .collect(),
                 ai_disclosure_enabled: rendition.ai_disclosure_enabled,
             }),
-        };
+        )?;
 
         let resp_res = self.browser_runner.execute(req).await;
         let now = self.clock.now();
 
         if let Ok(ref resp) = resp_res {
-            if let Some(ref state) = resp.updated_storage_state {
-                let _ = self
-                    .store
-                    .save_account_storage_state(&account.id, state, now);
-            }
+            let _ = self.maybe_save_storage_state(&account, resp.updated_storage_state.clone(), now);
             if let Some(ref err) = resp.error {
                 if err.code.triggers_quarantine() {
                     let reason = format!("{}: {}", err.code, err.message);
@@ -1850,11 +2340,87 @@ impl Orchestrator {
         self.store.save_rendition(&rendition)
     }
 
+    fn build_browser_request(
+        &self,
+        account: &ChannelAccount,
+        operation: BrowserOperation,
+        payload: Option<BrowserDraftPayload>,
+    ) -> Result<BrowserRunnerRequest, CoreError> {
+        let active_pack = self.store.get_active_adapter_pack()?;
+        let (stored_settings, _) = self.store.load_app_settings()?;
+
+        let (proxy, storage_state, external_profile_id, backend_api_url, browser_executable_path) =
+            match account.execution_backend {
+                ExecutionBackend::BuiltinBrowser => (
+                    self.resolve_browser_proxy(account)?,
+                    self.store.get_account_storage_state(&account.id)?,
+                    None,
+                    None,
+                    stored_settings.browser_executable_path,
+                ),
+                ExecutionBackend::Adspower => (
+                    None,
+                    None,
+                    account.external_profile_id.clone(),
+                    Some(stored_settings.adspower_api_url),
+                    None,
+                ),
+                ExecutionBackend::Bitbrowser => (
+                    None,
+                    None,
+                    account.external_profile_id.clone(),
+                    Some(stored_settings.bitbrowser_api_url),
+                    None,
+                ),
+            };
+
+        let egress_probe_url = if operation == BrowserOperation::EnvironmentPreflight {
+            Some(stored_settings.preflight_egress_probe_url)
+        } else {
+            None
+        };
+
+        Ok(BrowserRunnerRequest {
+            operation,
+            account_id: account.id.clone(),
+            platform: account.platform,
+            execution_backend: account.execution_backend,
+            external_profile_id,
+            backend_api_url,
+            browser_executable_path,
+            engine: self.config.browser_engine.clone(),
+            transport: self.config.browser_transport.clone(),
+            base_url: self.config.creator_base_url.clone(),
+            proxy,
+            storage_state,
+            payload,
+            adapter_pack: Some(active_pack),
+            egress_probe_url,
+            timeout_ms: None,
+        })
+    }
+
+    fn maybe_save_storage_state(
+        &self,
+        account: &ChannelAccount,
+        state: Option<Value>,
+        now: DateTime<Utc>,
+    ) -> Result<(), CoreError> {
+        if account.execution_backend.is_external_antidetect() {
+            return Ok(());
+        }
+        if let Some(val) = state {
+            self.store
+                .save_account_storage_state(&account.id, &val, now)?;
+        }
+        Ok(())
+    }
+
     fn resolve_browser_proxy(
         &self,
         account: &ChannelAccount,
     ) -> Result<Option<BrowserProxyConfig>, CoreError> {
-        if account.is_dev_direct {
+        if account.execution_backend.is_external_antidetect() || account.is_dev_direct {
             return Ok(None);
         }
         let proxy_id = account.proxy_endpoint_id.as_deref().ok_or_else(|| {

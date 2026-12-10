@@ -1,11 +1,15 @@
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use crate::domain::{AccountVariantPayload, Brief, CanonicalAsset, Persona};
+use crate::domain::{
+    AccountVariantPayload, AiRoleSettingsView, AppSettingsView, Brief, CanonicalAsset, Persona,
+    SettingsMode, TestAiConnectionRequest, TestAiConnectionResponse,
+};
 use crate::error::CoreError;
+use crate::store::{Store, StoredAppSettings, StoredAppSettingsSecrets};
 
 const MAX_STRUCTURED_RETRIES: usize = 2;
 
@@ -68,17 +72,112 @@ impl AiRouterConfig {
     }
 }
 
-fn env_or(key: &str, default: &str) -> String {
-    std::env::var(key)
-        .ok()
-        .filter(|v| !v.trim().is_empty())
-        .unwrap_or_else(|| default.to_string())
+#[derive(Debug, Clone, Default)]
+pub struct AiEnvOverrides {
+    pub canonical_base_url: Option<String>,
+    pub canonical_api_key: Option<String>,
+    pub canonical_model: Option<String>,
+    pub variant_base_url: Option<String>,
+    pub variant_api_key: Option<String>,
+    pub variant_model: Option<String>,
+    pub embedding_base_url: Option<String>,
+    pub embedding_api_key: Option<String>,
+    pub embedding_model: Option<String>,
+    pub image_base_url: Option<String>,
+    pub image_api_key: Option<String>,
+    pub image_model: Option<String>,
 }
 
-#[derive(Debug, Clone)]
+impl AiEnvOverrides {
+    pub fn from_env() -> Self {
+        Self {
+            canonical_base_url: env_opt("AI_CANONICAL_BASE_URL"),
+            canonical_api_key: env_opt("AI_CANONICAL_API_KEY"),
+            canonical_model: env_opt("AI_CANONICAL_MODEL"),
+            variant_base_url: env_opt("AI_VARIANT_BASE_URL"),
+            variant_api_key: env_opt("AI_VARIANT_API_KEY"),
+            variant_model: env_opt("AI_VARIANT_MODEL"),
+            embedding_base_url: env_opt("AI_EMBEDDING_BASE_URL"),
+            embedding_api_key: env_opt("AI_EMBEDDING_API_KEY"),
+            embedding_model: env_opt("AI_EMBEDDING_MODEL"),
+            image_base_url: env_opt("AI_IMAGE_BASE_URL"),
+            image_api_key: env_opt("AI_IMAGE_API_KEY"),
+            image_model: env_opt("AI_IMAGE_MODEL"),
+        }
+    }
+
+    pub fn active_override_fields(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        let pairs = [
+            ("AI_CANONICAL_BASE_URL", &self.canonical_base_url),
+            ("AI_CANONICAL_API_KEY", &self.canonical_api_key),
+            ("AI_CANONICAL_MODEL", &self.canonical_model),
+            ("AI_VARIANT_BASE_URL", &self.variant_base_url),
+            ("AI_VARIANT_API_KEY", &self.variant_api_key),
+            ("AI_VARIANT_MODEL", &self.variant_model),
+            ("AI_EMBEDDING_BASE_URL", &self.embedding_base_url),
+            ("AI_EMBEDDING_API_KEY", &self.embedding_api_key),
+            ("AI_EMBEDDING_MODEL", &self.embedding_model),
+            ("AI_IMAGE_BASE_URL", &self.image_base_url),
+            ("AI_IMAGE_API_KEY", &self.image_api_key),
+            ("AI_IMAGE_MODEL", &self.image_model),
+        ];
+        for (name, val) in pairs {
+            if val.is_some() {
+                out.push(name.to_string());
+            }
+        }
+        out
+    }
+
+    pub fn is_any_active(&self) -> bool {
+        !self.active_override_fields().is_empty()
+    }
+}
+
+fn env_opt(key: &str) -> Option<String> {
+    std::env::var(key)
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+}
+
+fn env_or(key: &str, default: &str) -> String {
+    env_opt(key).unwrap_or_else(|| default.to_string())
+}
+
+pub fn mask_api_key(key: &str) -> String {
+    let trimmed = key.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let chars: Vec<char> = trimmed.chars().collect();
+    if chars.len() <= 8 {
+        "****".to_string()
+    } else {
+        let prefix: String = chars[..3].iter().collect();
+        let suffix: String = chars[chars.len() - 4..].iter().collect();
+        format!("{prefix}****{suffix}")
+    }
+}
+
+#[derive(Clone)]
 pub struct AiRouter {
-    config: AiRouterConfig,
+    static_config: Option<AiRouterConfig>,
+    env_overrides: AiEnvOverrides,
+    store: Option<Store>,
     client: Client,
+    connectivity_timeout: Duration,
+}
+
+impl std::fmt::Debug for AiRouter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AiRouter")
+            .field("has_static_config", &self.static_config.is_some())
+            .field("has_store", &self.store.is_some())
+            .field("env_override_active", &self.env_overrides.is_any_active())
+            .finish()
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -129,14 +228,300 @@ impl AiRouter {
             .timeout(config.request_timeout)
             .build()
             .map_err(|e| CoreError::AiRouter(format!("failed to build HTTP client: {e}")))?;
-        Ok(Self { config, client })
+        Ok(Self {
+            static_config: Some(config),
+            env_overrides: AiEnvOverrides::default(),
+            store: None,
+            client,
+            connectivity_timeout: Duration::from_secs(10),
+        })
+    }
+
+    pub fn with_store(env_overrides: AiEnvOverrides, store: Store) -> Result<Self, CoreError> {
+        let client = Client::builder()
+            .timeout(Duration::from_secs(60))
+            .build()
+            .map_err(|e| CoreError::AiRouter(format!("failed to build HTTP client: {e}")))?;
+        Ok(Self {
+            static_config: None,
+            env_overrides,
+            store: Some(store),
+            client,
+            connectivity_timeout: Duration::from_secs(10),
+        })
+    }
+
+    pub fn with_connectivity_timeout(mut self, timeout: Duration) -> Self {
+        self.connectivity_timeout = timeout;
+        self
+    }
+
+    pub fn env_overrides(&self) -> &AiEnvOverrides {
+        &self.env_overrides
+    }
+
+    pub fn resolve_effective_config(&self, store_override: Option<&Store>) -> Result<AiRouterConfig, CoreError> {
+        if let Some(ref static_cfg) = self.static_config {
+            if !self.env_overrides.is_any_active() && self.store.is_none() {
+                return Ok(static_cfg.clone());
+            }
+        }
+
+        let effective_store = store_override.or(self.store.as_ref());
+        let (stored, secrets) = match effective_store {
+            Some(st) => st.load_app_settings()?,
+            None => (StoredAppSettings::default(), StoredAppSettingsSecrets::default()),
+        };
+
+        let resolved = resolve_from_env_and_stored(&self.env_overrides, &stored, &secrets);
+        if resolved.canonical_writer.base_url.trim().is_empty()
+            || resolved.canonical_writer.api_key.trim().is_empty()
+            || resolved.canonical_writer.model.trim().is_empty()
+        {
+            if let Some(ref static_cfg) = self.static_config {
+                return Ok(static_cfg.clone());
+            }
+            return Err(CoreError::Config(
+                "尚未配置 AI 模型参数，请前往「系统设置」填写 API Base URL、密钥与模型名称"
+                    .to_string(),
+            ));
+        }
+
+        Ok(resolved)
+    }
+
+    pub fn build_settings_view(&self, store: &Store) -> Result<AppSettingsView, CoreError> {
+        let (stored, secrets) = store.load_app_settings()?;
+        let effective = resolve_from_env_and_stored(&self.env_overrides, &stored, &secrets);
+
+        let effective_or_static_configured = (!effective.canonical_writer.base_url.trim().is_empty()
+            && !effective.canonical_writer.api_key.trim().is_empty()
+            && !effective.canonical_writer.model.trim().is_empty())
+            || self.static_config.as_ref().is_some_and(|c| {
+                !c.canonical_writer.base_url.trim().is_empty()
+                    && !c.canonical_writer.model.trim().is_empty()
+            });
+
+        let simple_has_api_key = secrets
+            .simple_api_key
+            .as_deref()
+            .is_some_and(|k| !k.trim().is_empty());
+        let simple_api_key_masked = secrets
+            .simple_api_key
+            .as_deref()
+            .filter(|k| !k.trim().is_empty())
+            .map(mask_api_key);
+
+        let role_view = |ep: &AiRoleEndpoint| AiRoleSettingsView {
+            base_url: ep.base_url.clone(),
+            model: ep.model.clone(),
+            has_api_key: !ep.api_key.trim().is_empty(),
+            api_key_masked: if ep.api_key.trim().is_empty() {
+                None
+            } else {
+                Some(mask_api_key(&ep.api_key))
+            },
+        };
+
+        let env_override_fields = self.env_overrides.active_override_fields();
+        let env_override_active = !env_override_fields.is_empty();
+
+        Ok(AppSettingsView {
+            settings_mode: stored.settings_mode,
+            simple_base_url: stored.simple_base_url,
+            simple_model: stored.simple_model,
+            simple_embedding_model: stored.simple_embedding_model,
+            simple_has_api_key,
+            simple_api_key_masked,
+            canonical_writer: role_view(&effective.canonical_writer),
+            variant_adapter: role_view(&effective.variant_adapter),
+            embedding: role_view(&effective.embedding),
+            optional_image_gen: effective.optional_image_gen.as_ref().map(role_view),
+            adspower_api_url: stored.adspower_api_url,
+            bitbrowser_api_url: stored.bitbrowser_api_url,
+            browser_executable_path: stored.browser_executable_path,
+            adapter_pack_manifest_url: stored.adapter_pack_manifest_url,
+            preflight_egress_probe_url: stored.preflight_egress_probe_url,
+            env_override_active,
+            env_override_fields,
+            ai_configured: effective_or_static_configured,
+        })
+    }
+
+    pub async fn test_connectivity(
+        &self,
+        req: TestAiConnectionRequest,
+        store: &Store,
+    ) -> TestAiConnectionResponse {
+        let fallback = self.resolve_effective_config(Some(store)).ok();
+        let (stored, secrets) = store.load_app_settings().unwrap_or_default();
+
+        let base_url = req
+            .base_url
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                fallback
+                    .as_ref()
+                    .map(|c| c.canonical_writer.base_url.clone())
+                    .filter(|s| !s.trim().is_empty())
+            })
+            .or_else(|| {
+                if !stored.simple_base_url.trim().is_empty() {
+                    Some(stored.simple_base_url.clone())
+                } else {
+                    None
+                }
+            })
+            .unwrap_or_default();
+
+        let api_key = req
+            .api_key
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                fallback
+                    .as_ref()
+                    .map(|c| c.canonical_writer.api_key.clone())
+                    .filter(|s| !s.trim().is_empty())
+            })
+            .or(secrets.simple_api_key)
+            .unwrap_or_default();
+
+        let model = req
+            .model
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                fallback
+                    .as_ref()
+                    .map(|c| c.canonical_writer.model.clone())
+                    .filter(|s| !s.trim().is_empty())
+            })
+            .or_else(|| {
+                if !stored.simple_model.trim().is_empty() {
+                    Some(stored.simple_model.clone())
+                } else {
+                    None
+                }
+            })
+            .unwrap_or_default();
+
+        if base_url.is_empty() || model.is_empty() {
+            return TestAiConnectionResponse {
+                ok: false,
+                latency_ms: 0,
+                model,
+                message: "请填写完整的 API Base URL 和模型名称后再测试连接".to_string(),
+                error_code: Some("invalid_config".to_string()),
+            };
+        }
+
+        let probe_client = match Client::builder().timeout(self.connectivity_timeout).build() {
+            Ok(c) => c,
+            Err(e) => {
+                return TestAiConnectionResponse {
+                    ok: false,
+                    latency_ms: 0,
+                    model,
+                    message: format!("创建 HTTP 客户端失败：{e}"),
+                    error_code: Some("network_error".to_string()),
+                };
+            }
+        };
+
+        let url = format!("{}/chat/completions", base_url.trim_end_matches('/'));
+        let body = json!({
+            "model": model,
+            "max_tokens": 8,
+            "messages": [{ "role": "user", "content": "ping" }]
+        });
+
+        let mut http_req = probe_client.post(&url).json(&body);
+        if !api_key.is_empty() {
+            http_req = http_req.bearer_auth(&api_key);
+        }
+
+        let started = Instant::now();
+        match http_req.send().await {
+            Ok(resp) => {
+                let latency_ms = started.elapsed().as_millis() as u64;
+                let status = resp.status();
+                if status.is_success() {
+                    return TestAiConnectionResponse {
+                        ok: true,
+                        latency_ms,
+                        model,
+                        message: format!("连接成功，模型响应正常（耗时 {latency_ms} ms）"),
+                        error_code: None,
+                    };
+                }
+                let err_text = resp.text().await.unwrap_or_default();
+                let (code, msg) = match status.as_u16() {
+                    401 | 403 => (
+                        "auth_failed",
+                        format!("API Key 无效或无访问权限（HTTP {}）", status.as_u16()),
+                    ),
+                    404 => (
+                        "model_unavailable",
+                        format!("模型「{model}」不可用或 Base URL 路径错误（HTTP 404）"),
+                    ),
+                    429 => (
+                        "rate_limited",
+                        "接口触发限流或账户余额不足（HTTP 429）".to_string(),
+                    ),
+                    _ => (
+                        "http_error",
+                        format!(
+                            "上游接口返回异常状态 HTTP {}：{}",
+                            status.as_u16(),
+                            err_text.chars().take(160).collect::<String>()
+                        ),
+                    ),
+                };
+                TestAiConnectionResponse {
+                    ok: false,
+                    latency_ms,
+                    model,
+                    message: msg,
+                    error_code: Some(code.to_string()),
+                }
+            }
+            Err(err) => {
+                let latency_ms = started.elapsed().as_millis() as u64;
+                if err.is_timeout() {
+                    TestAiConnectionResponse {
+                        ok: false,
+                        latency_ms,
+                        model,
+                        message: format!(
+                            "连接超时（超过 {} 秒），请检查 Base URL 或网络代理设置",
+                            self.connectivity_timeout.as_secs()
+                        ),
+                        error_code: Some("timeout".to_string()),
+                    }
+                } else {
+                    TestAiConnectionResponse {
+                        ok: false,
+                        latency_ms,
+                        model,
+                        message: format!("网络请求失败：{err}"),
+                        error_code: Some("network_error".to_string()),
+                    }
+                }
+            }
+        }
     }
 
     pub fn has_image_generator(&self) -> bool {
-        self.config.optional_image_gen.is_some()
+        self.resolve_effective_config(None)
+            .ok()
+            .and_then(|c| c.optional_image_gen)
+            .is_some()
     }
 
     pub async fn generate_canonical_asset(&self, brief: &Brief) -> Result<CanonicalAsset, CoreError> {
+        let cfg = self.resolve_effective_config(None)?;
         let system_prompt = "You are a structured editorial strategist for multi-account social content. \
 Return ONLY valid JSON matching the CanonicalAsset schema: \
 {\"core_angle\":\"10..200 chars\",\"headline\":\"4..40 chars\",\"key_points\":[\"3..8 items\"],\"body_outline\":\"string\",\"suggested_hashtags\":[\"3..10 items\"],\"target_card_count\":4..9}.";
@@ -163,7 +548,7 @@ Return ONLY valid JSON matching the CanonicalAsset schema: \
         let mut last_error = String::new();
         for attempt in 0..=MAX_STRUCTURED_RETRIES {
             let raw = self
-                .call_chat_completion(&self.config.canonical_writer, &messages)
+                .call_chat_completion(&cfg.canonical_writer, &messages)
                 .await?;
             match parse_json_payload::<CanonicalAsset>(&raw).and_then(|asset| {
                 asset.validate()?;
@@ -197,6 +582,7 @@ Return ONLY valid JSON matching the CanonicalAsset schema: \
         &self,
         input: VariantGenerationInput<'_>,
     ) -> Result<AccountVariantPayload, CoreError> {
+        let cfg = self.resolve_effective_config(None)?;
         let VariantGenerationInput {
             brief,
             canonical,
@@ -242,11 +628,10 @@ Brief Title: {}\nCanonical Asset JSON: {}{}",
         let mut last_error = String::new();
         for attempt in 0..=MAX_STRUCTURED_RETRIES {
             let raw = self
-                .call_chat_completion(&self.config.variant_adapter, &messages)
+                .call_chat_completion(&cfg.variant_adapter, &messages)
                 .await?;
             match parse_json_payload::<AccountVariantPayload>(&raw).and_then(|mut payload| {
                 payload.validate_structure()?;
-                // Attach raw brief images to cover/body slots when provided and unspecified
                 for (idx, img_path) in brief.raw_image_paths.iter().enumerate() {
                     if let Some(card) = payload.cards.get_mut(idx) {
                         if card.image_path.is_none() {
@@ -281,18 +666,19 @@ Brief Title: {}\nCanonical Asset JSON: {}{}",
     }
 
     pub async fn embed_text(&self, text: &str) -> Result<Vec<f32>, CoreError> {
+        let cfg = self.resolve_effective_config(None)?;
         let url = format!(
             "{}/embeddings",
-            self.config.embedding.base_url.trim_end_matches('/')
+            cfg.embedding.base_url.trim_end_matches('/')
         );
         let body = json!({
-            "model": self.config.embedding.model,
+            "model": cfg.embedding.model,
             "input": text,
         });
 
         let mut req = self.client.post(&url).json(&body);
-        if !self.config.embedding.api_key.is_empty() {
-            req = req.bearer_auth(&self.config.embedding.api_key);
+        if !cfg.embedding.api_key.is_empty() {
+            req = req.bearer_auth(&cfg.embedding.api_key);
         }
 
         let resp = req
@@ -367,6 +753,186 @@ Brief Title: {}\nCanonical Asset JSON: {}{}",
             .next()
             .and_then(|c| c.message.content)
             .ok_or_else(|| CoreError::AiRouter("chat completion returned empty choice".to_string()))
+    }
+}
+
+fn non_empty_str(s: &str) -> Option<String> {
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+fn resolve_from_env_and_stored(
+    env: &AiEnvOverrides,
+    stored: &StoredAppSettings,
+    secrets: &StoredAppSettingsSecrets,
+) -> AiRouterConfig {
+    let simple_url = non_empty_str(&stored.simple_base_url);
+    let simple_model = non_empty_str(&stored.simple_model);
+    let simple_emb_model = non_empty_str(&stored.simple_embedding_model)
+        .unwrap_or_else(|| "text-embedding-3-small".to_string());
+    let simple_key = secrets
+        .simple_api_key
+        .as_deref()
+        .and_then(non_empty_str);
+
+    let is_advanced = stored.settings_mode == SettingsMode::Advanced;
+
+    let stored_canonical_url = if is_advanced {
+        non_empty_str(&stored.canonical_base_url).or_else(|| simple_url.clone())
+    } else {
+        simple_url.clone()
+    };
+    let stored_canonical_model = if is_advanced {
+        non_empty_str(&stored.canonical_model).or_else(|| simple_model.clone())
+    } else {
+        simple_model.clone()
+    };
+    let stored_canonical_key = if is_advanced {
+        secrets
+            .canonical_api_key
+            .as_deref()
+            .and_then(non_empty_str)
+            .or_else(|| simple_key.clone())
+    } else {
+        simple_key.clone()
+    };
+
+    let canonical_base_url = env
+        .canonical_base_url
+        .clone()
+        .or(stored_canonical_url)
+        .unwrap_or_default();
+    let canonical_api_key = env
+        .canonical_api_key
+        .clone()
+        .or(stored_canonical_key)
+        .unwrap_or_default();
+    let canonical_model = env
+        .canonical_model
+        .clone()
+        .or(stored_canonical_model)
+        .unwrap_or_default();
+
+    let stored_variant_url = if is_advanced {
+        non_empty_str(&stored.variant_base_url).or_else(|| simple_url.clone())
+    } else {
+        simple_url.clone()
+    };
+    let stored_variant_model = if is_advanced {
+        non_empty_str(&stored.variant_model).or_else(|| simple_model.clone())
+    } else {
+        simple_model.clone()
+    };
+    let stored_variant_key = if is_advanced {
+        secrets
+            .variant_api_key
+            .as_deref()
+            .and_then(non_empty_str)
+            .or_else(|| simple_key.clone())
+    } else {
+        simple_key.clone()
+    };
+
+    let variant_base_url = env
+        .variant_base_url
+        .clone()
+        .or_else(|| env.canonical_base_url.clone())
+        .or(stored_variant_url)
+        .unwrap_or_else(|| canonical_base_url.clone());
+    let variant_api_key = env
+        .variant_api_key
+        .clone()
+        .or_else(|| env.canonical_api_key.clone())
+        .or(stored_variant_key)
+        .unwrap_or_else(|| canonical_api_key.clone());
+    let variant_model = env
+        .variant_model
+        .clone()
+        .or_else(|| env.canonical_model.clone())
+        .or(stored_variant_model)
+        .unwrap_or_else(|| canonical_model.clone());
+
+    let stored_emb_url = if is_advanced {
+        non_empty_str(&stored.embedding_base_url).or_else(|| simple_url.clone())
+    } else {
+        simple_url.clone()
+    };
+    let stored_emb_model = if is_advanced {
+        non_empty_str(&stored.embedding_model).unwrap_or_else(|| simple_emb_model.clone())
+    } else {
+        simple_emb_model
+    };
+    let stored_emb_key = if is_advanced {
+        secrets
+            .embedding_api_key
+            .as_deref()
+            .and_then(non_empty_str)
+            .or_else(|| simple_key.clone())
+    } else {
+        simple_key.clone()
+    };
+
+    let embedding_base_url = env
+        .embedding_base_url
+        .clone()
+        .or_else(|| env.canonical_base_url.clone())
+        .or(stored_emb_url)
+        .unwrap_or_else(|| canonical_base_url.clone());
+    let embedding_api_key = env
+        .embedding_api_key
+        .clone()
+        .or_else(|| env.canonical_api_key.clone())
+        .or(stored_emb_key)
+        .unwrap_or_else(|| canonical_api_key.clone());
+    let embedding_model = env
+        .embedding_model
+        .clone()
+        .unwrap_or(stored_emb_model);
+
+    let image_base_url = env
+        .image_base_url
+        .clone()
+        .or_else(|| stored.image_base_url.as_deref().and_then(non_empty_str));
+    let optional_image_gen = image_base_url.map(|base_url| AiRoleEndpoint {
+        base_url,
+        api_key: env
+            .image_api_key
+            .clone()
+            .or_else(|| secrets.image_api_key.as_deref().and_then(non_empty_str))
+            .unwrap_or_else(|| canonical_api_key.clone()),
+        model: env
+            .image_model
+            .clone()
+            .or_else(|| stored.image_model.as_deref().and_then(non_empty_str))
+            .unwrap_or_else(|| "gpt-image-1".to_string()),
+        temperature: 0.0,
+    });
+
+    AiRouterConfig {
+        canonical_writer: AiRoleEndpoint {
+            base_url: canonical_base_url,
+            api_key: canonical_api_key,
+            model: canonical_model,
+            temperature: 0.4,
+        },
+        variant_adapter: AiRoleEndpoint {
+            base_url: variant_base_url,
+            api_key: variant_api_key,
+            model: variant_model,
+            temperature: 0.7,
+        },
+        embedding: AiRoleEndpoint {
+            base_url: embedding_base_url,
+            api_key: embedding_api_key,
+            model: embedding_model,
+            temperature: 0.0,
+        },
+        optional_image_gen,
+        request_timeout: Duration::from_secs(60),
     }
 }
 

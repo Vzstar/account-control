@@ -1,32 +1,143 @@
 use std::path::Path;
 use std::str::FromStr;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 
 use chrono::{DateTime, Duration, Utc};
-use rusqlite::{params, Connection, OptionalExtension};
-use serde_json::Value;
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
 use uuid::Uuid;
 
+use crate::adapter_pack::{
+    bundled_baseline_envelope, BUNDLED_BASELINE_VERSION, DEFAULT_ROLLBACK_THRESHOLD,
+};
 use crate::domain::{
-    AccountVariant, AuditEvent, Brief, BriefStatus, CanonicalAsset, CardSpec, ChannelAccount,
+    AccountVariant, AdapterPack, AdapterPackHistoryItem, AdapterPackStateResponse,
+    AdapterPackStatus, AuditEvent, Brief, BriefStatus, CanonicalAsset, CardSpec, ChannelAccount,
     ChannelAccountStatus, ComplianceGateReport, CreateBriefRequest, CreateChannelAccountRequest,
     CreatePersonaRequest, CreateProxyRequest, DeduplicationGateReport, DraftDelivery,
-    DraftDeliveryStatus, Persona, PersonaStyleConfig, Platform, PlatformRendition,
+    DraftDeliveryStatus, EnvironmentPreflightReport, EnvironmentPreflightStatus, ExecutionBackend,
+    Persona, PersonaStyleConfig, Platform, PlatformRendition, PreservedBusinessCounts,
     ProhibitedRule, ProhibitedRuleInput, ProxyCredentials, ProxyEndpoint, ProxyScheme,
-    RenderedCardFile, TemplateId, UpdatePersonaRequest, VariantStatus,
+    RenderedCardFile, SettingsMode, SignedAdapterPackEnvelope, TemplateId,
+    UpdateChannelAccountRequest, UpdatePersonaRequest, VariantStatus,
 };
 use crate::error::CoreError;
 use crate::gates::{default_prohibited_rules, DedupReference};
+use crate::keyring::VAULT_SENTINEL_METADATA_KEY;
+use crate::preflight::SiblingPreflightSnapshot;
 use crate::vault::SecretVault;
+
+pub const DEFAULT_ADSPOWER_API_URL: &str = "http://127.0.0.1:50325";
+pub const DEFAULT_BITBROWSER_API_URL: &str = "http://127.0.0.1:54345";
+pub const DEFAULT_EGRESS_PROBE_URL: &str = "https://api.ipify.org?format=json";
+const ADAPTER_CONSECUTIVE_BROKEN_META_KEY: &str = "adapter_pack_consecutive_selector_broken";
+const ADAPTER_ROLLBACK_THRESHOLD_META_KEY: &str = "adapter_pack_rollback_threshold";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StoredAppSettings {
+    #[serde(default)]
+    pub settings_mode: SettingsMode,
+    #[serde(default)]
+    pub simple_base_url: String,
+    #[serde(default)]
+    pub simple_model: String,
+    #[serde(default)]
+    pub simple_embedding_model: String,
+    #[serde(default)]
+    pub canonical_base_url: String,
+    #[serde(default)]
+    pub canonical_model: String,
+    #[serde(default)]
+    pub variant_base_url: String,
+    #[serde(default)]
+    pub variant_model: String,
+    #[serde(default)]
+    pub embedding_base_url: String,
+    #[serde(default)]
+    pub embedding_model: String,
+    #[serde(default)]
+    pub image_base_url: Option<String>,
+    #[serde(default)]
+    pub image_model: Option<String>,
+    #[serde(default = "default_adspower_url")]
+    pub adspower_api_url: String,
+    #[serde(default = "default_bitbrowser_url")]
+    pub bitbrowser_api_url: String,
+    #[serde(default)]
+    pub browser_executable_path: Option<String>,
+    #[serde(default)]
+    pub adapter_pack_manifest_url: Option<String>,
+    #[serde(default = "default_egress_probe_url")]
+    pub preflight_egress_probe_url: String,
+}
+
+fn default_adspower_url() -> String {
+    DEFAULT_ADSPOWER_API_URL.to_string()
+}
+
+fn default_bitbrowser_url() -> String {
+    DEFAULT_BITBROWSER_API_URL.to_string()
+}
+
+fn default_egress_probe_url() -> String {
+    DEFAULT_EGRESS_PROBE_URL.to_string()
+}
+
+impl Default for StoredAppSettings {
+    fn default() -> Self {
+        Self {
+            settings_mode: SettingsMode::Simple,
+            simple_base_url: String::new(),
+            simple_model: "gpt-4o-mini".to_string(),
+            simple_embedding_model: "text-embedding-3-small".to_string(),
+            canonical_base_url: String::new(),
+            canonical_model: String::new(),
+            variant_base_url: String::new(),
+            variant_model: String::new(),
+            embedding_base_url: String::new(),
+            embedding_model: String::new(),
+            image_base_url: None,
+            image_model: None,
+            adspower_api_url: default_adspower_url(),
+            bitbrowser_api_url: default_bitbrowser_url(),
+            browser_executable_path: None,
+            adapter_pack_manifest_url: None,
+            preflight_egress_probe_url: default_egress_probe_url(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct StoredAppSettingsSecrets {
+    #[serde(default)]
+    pub simple_api_key: Option<String>,
+    #[serde(default)]
+    pub canonical_api_key: Option<String>,
+    #[serde(default)]
+    pub variant_api_key: Option<String>,
+    #[serde(default)]
+    pub embedding_api_key: Option<String>,
+    #[serde(default)]
+    pub image_api_key: Option<String>,
+}
 
 #[derive(Clone)]
 pub struct Store {
     conn: Arc<Mutex<Connection>>,
-    vault: SecretVault,
+    vault: Arc<RwLock<Option<SecretVault>>>,
+    recovery_reason: Arc<RwLock<Option<String>>>,
 }
 
 impl Store {
     pub fn open(db_path: &Path, vault: SecretVault) -> Result<Self, CoreError> {
+        Self::open_with_optional_vault(db_path, Some(vault))
+    }
+
+    pub fn open_with_optional_vault(
+        db_path: &Path,
+        vault: Option<SecretVault>,
+    ) -> Result<Self, CoreError> {
         if let Some(parent) = db_path.parent() {
             if !parent.as_os_str().is_empty() {
                 std::fs::create_dir_all(parent)?;
@@ -42,10 +153,149 @@ impl Store {
 
         let store = Self {
             conn: Arc::new(Mutex::new(conn)),
-            vault,
+            vault: Arc::new(RwLock::new(vault)),
+            recovery_reason: Arc::new(RwLock::new(None)),
         };
         store.migrate()?;
         Ok(store)
+    }
+
+    fn require_vault(&self) -> Result<SecretVault, CoreError> {
+        if let Some(reason) = self.recovery_reason() {
+            return Err(CoreError::RecoveryRequired(reason));
+        }
+        self.vault
+            .read()
+            .expect("vault rwlock poisoned")
+            .clone()
+            .ok_or_else(|| {
+                CoreError::RecoveryRequired(
+                    "主密钥未就绪，请先执行加密凭据重置".to_string(),
+                )
+            })
+    }
+
+    pub fn is_recovery_required(&self) -> bool {
+        self.recovery_reason
+            .read()
+            .expect("recovery_reason rwlock poisoned")
+            .is_some()
+    }
+
+    pub fn recovery_reason(&self) -> Option<String> {
+        self.recovery_reason
+            .read()
+            .expect("recovery_reason rwlock poisoned")
+            .clone()
+    }
+
+    pub fn set_recovery_required(&self, reason: Option<String>) {
+        *self
+            .recovery_reason
+            .write()
+            .expect("recovery_reason rwlock poisoned") = reason;
+    }
+
+    pub fn set_active_vault(&self, vault: SecretVault) {
+        *self.vault.write().expect("vault rwlock poisoned") = Some(vault);
+    }
+
+    pub fn get_metadata(&self, key: &str) -> Result<Option<String>, CoreError> {
+        let conn = self.conn.lock().expect("sqlite mutex poisoned");
+        conn.query_row(
+            "SELECT value FROM metadata WHERE key = ?1",
+            params![key],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(CoreError::from)
+    }
+
+    pub fn set_metadata(&self, key: &str, value: &str) -> Result<(), CoreError> {
+        let conn = self.conn.lock().expect("sqlite mutex poisoned");
+        conn.execute(
+            "INSERT INTO metadata (key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![key, value],
+        )?;
+        Ok(())
+    }
+
+    pub fn checkpoint_wal(&self) -> Result<(), CoreError> {
+        let conn = self.conn.lock().expect("sqlite mutex poisoned");
+        conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
+        Ok(())
+    }
+
+    pub fn count_preserved_business_records(&self) -> Result<PreservedBusinessCounts, CoreError> {
+        let conn = self.conn.lock().expect("sqlite mutex poisoned");
+        let count_table = |table: &str| -> Result<usize, CoreError> {
+            let n: i64 = conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| {
+                r.get(0)
+            })?;
+            Ok(n.max(0) as usize)
+        };
+        Ok(PreservedBusinessCounts {
+            personas: count_table("personas")?,
+            accounts: count_table("channel_accounts")?,
+            briefs: count_table("briefs")?,
+            variants: count_table("account_variants")?,
+            renditions: count_table("platform_renditions")?,
+            deliveries: count_table("draft_deliveries")?,
+            audit_events: count_table("audit_events")?,
+        })
+    }
+
+    pub fn reset_encrypted_secrets_and_swap_vault(
+        &self,
+        new_vault: SecretVault,
+        new_sentinel_b64: &str,
+        now: DateTime<Utc>,
+    ) -> Result<PreservedBusinessCounts, CoreError> {
+        let now_str = now.to_rfc3339();
+        {
+            let mut conn = self.conn.lock().expect("sqlite mutex poisoned");
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            tx.execute(
+                "UPDATE proxy_endpoints SET credentials_ciphertext = NULL, has_credentials = 0",
+                [],
+            )?;
+            tx.execute(
+                "UPDATE channel_accounts SET storage_state_ciphertext = NULL, updated_at = ?1",
+                params![now_str],
+            )?;
+            tx.execute(
+                "UPDATE app_settings SET api_keys_ciphertext = NULL, updated_at = ?1",
+                params![now_str],
+            )?;
+            tx.execute(
+                "INSERT INTO metadata (key, value) VALUES (?1, ?2)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![VAULT_SENTINEL_METADATA_KEY, new_sentinel_b64],
+            )?;
+            let event_id = Uuid::new_v4().to_string();
+            tx.execute(
+                "INSERT INTO audit_events
+                 (id, event_type, entity_type, entity_id, account_id, severity, message,
+                  payload_json, created_at)
+                 VALUES (?1, ?2, ?3, ?4, NULL, ?5, ?6, ?7, ?8)",
+                params![
+                    event_id,
+                    "vault_credentials_reset",
+                    "system",
+                    "vault",
+                    "warning",
+                    "Operator reset encrypted credentials and rotated local master key; all business data preserved",
+                    serde_json::to_string(&json!({ "non_destructive": true }))?,
+                    now_str,
+                ],
+            )?;
+            tx.commit()?;
+        }
+
+        self.set_active_vault(new_vault);
+        self.set_recovery_required(None);
+        self.count_preserved_business_records()
     }
 
     fn migrate(&self) -> Result<(), CoreError> {
@@ -205,8 +455,124 @@ impl Store {
                 created_at TEXT NOT NULL
             );
 
-            CREATE INDEX IF NOT EXISTS idx_audit_created ON audit_events(created_at);",
+            CREATE INDEX IF NOT EXISTS idx_audit_created ON audit_events(created_at);
+
+            CREATE TABLE IF NOT EXISTS app_settings (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                settings_json TEXT NOT NULL,
+                api_keys_ciphertext BLOB,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS adapter_packs (
+                version TEXT PRIMARY KEY,
+                platform TEXT NOT NULL,
+                status TEXT NOT NULL,
+                key_id TEXT NOT NULL,
+                signature_verified INTEGER NOT NULL DEFAULT 1,
+                payload_json TEXT NOT NULL,
+                signature_base64 TEXT NOT NULL,
+                activated_at TEXT NOT NULL,
+                is_active INTEGER NOT NULL DEFAULT 0,
+                is_known_good INTEGER NOT NULL DEFAULT 0,
+                sort_seq INTEGER NOT NULL DEFAULT 0
+            );
+
+            CREATE TABLE IF NOT EXISTS preflight_history (
+                id TEXT PRIMARY KEY,
+                account_id TEXT NOT NULL REFERENCES channel_accounts(id),
+                status TEXT NOT NULL,
+                report_json TEXT NOT NULL,
+                checked_at TEXT NOT NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_preflight_history_account
+                ON preflight_history(account_id, checked_at);",
         )?;
+
+        // Phase 1 -> Phase 1.5 additive column migrations on channel_accounts.
+        let existing_cols: Vec<String> = {
+            let mut stmt = conn.prepare("PRAGMA table_info(channel_accounts)")?;
+            let rows = stmt
+                .query_map([], |r| r.get::<_, String>(1))?
+                .collect::<Result<Vec<_>, _>>()?;
+            rows
+        };
+        let ensure_col = |col_name: &str, alter_sql: &str| -> Result<(), CoreError> {
+            if !existing_cols.iter().any(|c| c == col_name) {
+                conn.execute(alter_sql, [])?;
+            }
+            Ok(())
+        };
+        ensure_col(
+            "execution_backend",
+            "ALTER TABLE channel_accounts ADD COLUMN execution_backend TEXT NOT NULL DEFAULT 'builtin_browser'",
+        )?;
+        ensure_col(
+            "external_profile_id",
+            "ALTER TABLE channel_accounts ADD COLUMN external_profile_id TEXT",
+        )?;
+        ensure_col(
+            "last_preflight_at",
+            "ALTER TABLE channel_accounts ADD COLUMN last_preflight_at TEXT",
+        )?;
+        ensure_col(
+            "last_preflight_status",
+            "ALTER TABLE channel_accounts ADD COLUMN last_preflight_status TEXT",
+        )?;
+        ensure_col(
+            "last_preflight_report_json",
+            "ALTER TABLE channel_accounts ADD COLUMN last_preflight_report_json TEXT",
+        )?;
+        ensure_col(
+            "last_egress_ip",
+            "ALTER TABLE channel_accounts ADD COLUMN last_egress_ip TEXT",
+        )?;
+        ensure_col(
+            "last_fingerprint_hash",
+            "ALTER TABLE channel_accounts ADD COLUMN last_fingerprint_hash TEXT",
+        )?;
+
+        conn.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_unique_external_profile
+             ON channel_accounts(execution_backend, external_profile_id)
+             WHERE external_profile_id IS NOT NULL AND status != 'archived'",
+            [],
+        )?;
+
+        // Seed bundled baseline adapter pack if none exist yet.
+        let pack_count: i64 =
+            conn.query_row("SELECT COUNT(*) FROM adapter_packs", [], |r| r.get(0))?;
+        if pack_count == 0 {
+            let baseline = bundled_baseline_envelope();
+            let now_str = Utc::now().to_rfc3339();
+            conn.execute(
+                "INSERT INTO adapter_packs
+                 (version, platform, status, key_id, signature_verified, payload_json,
+                  signature_base64, activated_at, is_active, is_known_good, sort_seq)
+                 VALUES (?1, ?2, ?3, ?4, 1, ?5, ?6, ?7, 1, 1, 1)",
+                params![
+                    baseline.payload.version,
+                    baseline.payload.platform.as_str(),
+                    AdapterPackStatus::BundledBaseline.as_str(),
+                    baseline.key_id,
+                    serde_json::to_string(&baseline.payload)?,
+                    baseline.signature_base64,
+                    now_str,
+                ],
+            )?;
+            conn.execute(
+                "INSERT OR IGNORE INTO metadata (key, value) VALUES (?1, '0')",
+                params![ADAPTER_CONSECUTIVE_BROKEN_META_KEY],
+            )?;
+            conn.execute(
+                "INSERT OR IGNORE INTO metadata (key, value) VALUES (?1, ?2)",
+                params![
+                    ADAPTER_ROLLBACK_THRESHOLD_META_KEY,
+                    DEFAULT_ROLLBACK_THRESHOLD.to_string(),
+                ],
+            )?;
+        }
 
         let initialized: Option<String> = conn
             .query_row(
@@ -287,7 +653,7 @@ impl Store {
         }
 
         let mut conn = self.conn.lock().expect("sqlite mutex poisoned");
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute("DELETE FROM compliance_rules", [])?;
         let mut saved = Vec::with_capacity(inputs.len());
         for (idx, input) in inputs.into_iter().enumerate() {
@@ -468,7 +834,8 @@ impl Store {
                 row?;
             let username = match cred_blob {
                 Some(blob) => {
-                    let creds: ProxyCredentials = self.vault.decrypt_json(&blob)?;
+                    let vault = self.require_vault()?;
+                    let creds: ProxyCredentials = vault.decrypt_json(&blob)?;
                     creds.username
                 }
                 None => None,
@@ -503,11 +870,12 @@ impl Store {
         let password = req.password.filter(|s| !s.is_empty());
         let has_credentials = username.is_some() || password.is_some();
         let cred_blob = if has_credentials {
+            let vault = self.require_vault()?;
             let creds = ProxyCredentials {
                 username: username.clone(),
                 password,
             };
-            Some(self.vault.encrypt_json(&creds)?)
+            Some(vault.encrypt_json(&creds)?)
         } else {
             None
         };
@@ -575,7 +943,10 @@ impl Store {
 
         let (id, label, scheme, host, port, cred_blob, has_creds, created_at, bound_acct) = row;
         let creds = match cred_blob {
-            Some(blob) => Some(self.vault.decrypt_json::<ProxyCredentials>(&blob)?),
+            Some(blob) => {
+                let vault = self.require_vault()?;
+                Some(vault.decrypt_json::<ProxyCredentials>(&blob)?)
+            }
             None => None,
         };
         let endpoint = ProxyEndpoint {
@@ -594,7 +965,7 @@ impl Store {
 
     pub fn delete_proxy(&self, id: &str) -> Result<(), CoreError> {
         let mut conn = self.conn.lock().expect("sqlite mutex poisoned");
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let exists: Option<String> = tx
             .query_row(
                 "SELECT id FROM proxy_endpoints WHERE id = ?1",
@@ -625,14 +996,15 @@ impl Store {
         Ok(())
     }
 
-    // --- Channel Accounts (Exclusive Proxy & Single dev_direct per ADR-0003) ---
+    // --- Channel Accounts (Split Custody: Exclusive Proxy / dev_direct / External Profile ID) ---
 
     pub fn list_accounts(&self) -> Result<Vec<ChannelAccount>, CoreError> {
         let conn = self.conn.lock().expect("sqlite mutex poisoned");
         let mut stmt = conn.prepare(
-            "SELECT id, persona_id, platform, display_name, status, proxy_endpoint_id,
-                    is_dev_direct, quarantine_reason, last_canary_at, last_canary_ok,
-                    last_canary_details, created_at, updated_at
+            "SELECT id, persona_id, platform, display_name, status, execution_backend,
+                    external_profile_id, proxy_endpoint_id, is_dev_direct, quarantine_reason,
+                    last_canary_at, last_canary_ok, last_canary_details, last_preflight_at,
+                    last_preflight_status, last_preflight_report_json, created_at, updated_at
              FROM channel_accounts ORDER BY created_at DESC",
         )?;
         let rows = stmt.query_map([], map_account_row)?;
@@ -646,9 +1018,10 @@ impl Store {
     pub fn get_account(&self, id: &str) -> Result<ChannelAccount, CoreError> {
         let conn = self.conn.lock().expect("sqlite mutex poisoned");
         conn.query_row(
-            "SELECT id, persona_id, platform, display_name, status, proxy_endpoint_id,
-                    is_dev_direct, quarantine_reason, last_canary_at, last_canary_ok,
-                    last_canary_details, created_at, updated_at
+            "SELECT id, persona_id, platform, display_name, status, execution_backend,
+                    external_profile_id, proxy_endpoint_id, is_dev_direct, quarantine_reason,
+                    last_canary_at, last_canary_ok, last_canary_details, last_preflight_at,
+                    last_preflight_status, last_preflight_report_json, created_at, updated_at
              FROM channel_accounts WHERE id = ?1",
             params![id],
             map_account_row,
@@ -669,23 +1042,23 @@ impl Store {
             ));
         }
 
-        let proxy_id = req.proxy_endpoint_id.filter(|s| !s.trim().is_empty());
-        if req.is_dev_direct && proxy_id.is_some() {
-            return Err(CoreError::Validation(
-                "dev_direct account must not specify a proxy_endpoint_id".to_string(),
-            ));
-        }
-        if !req.is_dev_direct && proxy_id.is_none() {
-            return Err(CoreError::Validation(
-                "non-dev_direct channel account requires an exclusive proxy_endpoint_id (ADR-0003)"
-                    .to_string(),
-            ));
-        }
+        let backend = req.execution_backend;
+        let external_profile_id = req
+            .external_profile_id
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let mut proxy_id = req
+            .proxy_endpoint_id
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let is_dev_direct = req.is_dev_direct;
+
+        validate_split_custody(backend, external_profile_id.as_deref(), &mut proxy_id, is_dev_direct)?;
 
         let id = Uuid::new_v4().to_string();
         let now_str = now.to_rfc3339();
         let mut conn = self.conn.lock().expect("sqlite mutex poisoned");
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
         let persona_exists: Option<String> = tx
             .query_row(
@@ -729,7 +1102,7 @@ impl Store {
             }
         }
 
-        if req.is_dev_direct {
+        if is_dev_direct {
             let conflict: Option<String> = tx
                 .query_row(
                     "SELECT id FROM channel_accounts
@@ -745,19 +1118,39 @@ impl Store {
             }
         }
 
+        if let Some(ref ext_id) = external_profile_id {
+            let conflict: Option<String> = tx
+                .query_row(
+                    "SELECT id FROM channel_accounts
+                     WHERE execution_backend = ?1 AND external_profile_id = ?2
+                       AND status != 'archived' LIMIT 1",
+                    params![backend.as_str(), ext_id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if let Some(other) = conflict {
+                return Err(CoreError::Conflict(format!(
+                    "external_profile_id '{ext_id}' on {} is already bound to channel account '{other}'",
+                    backend.as_str()
+                )));
+            }
+        }
+
         let insert_res = tx.execute(
             "INSERT INTO channel_accounts
-             (id, persona_id, platform, display_name, status, proxy_endpoint_id,
-              is_dev_direct, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+             (id, persona_id, platform, display_name, status, execution_backend,
+              external_profile_id, proxy_endpoint_id, is_dev_direct, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
             params![
                 id,
                 req.persona_id,
                 req.platform.as_str(),
                 req.display_name.trim(),
                 ChannelAccountStatus::PendingAuth.as_str(),
+                backend.as_str(),
+                external_profile_id,
                 proxy_id,
-                req.is_dev_direct as i32,
+                is_dev_direct as i32,
                 now_str,
                 now_str,
             ],
@@ -769,7 +1162,8 @@ impl Store {
                 if err.code == rusqlite::ErrorCode::ConstraintViolation =>
             {
                 return Err(CoreError::Conflict(
-                    "exclusive proxy or single dev_direct constraint violated".to_string(),
+                    "exclusive proxy, external_profile_id, or single dev_direct constraint violated"
+                        .to_string(),
                 ));
             }
             Err(e) => return Err(CoreError::from(e)),
@@ -778,6 +1172,303 @@ impl Store {
         tx.commit()?;
         drop(conn);
         self.get_account(&id)
+    }
+
+    pub fn update_account(
+        &self,
+        id: &str,
+        req: UpdateChannelAccountRequest,
+        now: DateTime<Utc>,
+    ) -> Result<ChannelAccount, CoreError> {
+        let existing = self.get_account(id)?;
+        let display_name = match req.display_name {
+            Some(name) => {
+                let trimmed = name.trim().to_string();
+                if trimmed.is_empty() {
+                    return Err(CoreError::Validation(
+                        "channel account display_name must not be empty".to_string(),
+                    ));
+                }
+                trimmed
+            }
+            None => existing.display_name.clone(),
+        };
+
+        let persona_id = req.persona_id.unwrap_or_else(|| existing.persona_id.clone());
+        let backend = req.execution_backend.unwrap_or(existing.execution_backend);
+
+        let external_profile_provided = req.external_profile_id.is_some();
+        let mut external_profile_id = match req.external_profile_id {
+            Some(s) => {
+                let trimmed = s.trim().to_string();
+                if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(trimmed)
+                }
+            }
+            None => {
+                if backend == ExecutionBackend::BuiltinBrowser
+                    && existing.execution_backend != ExecutionBackend::BuiltinBrowser
+                {
+                    None
+                } else {
+                    existing.external_profile_id.clone()
+                }
+            }
+        };
+
+        let mut proxy_id = match req.proxy_endpoint_id {
+            Some(s) => {
+                let trimmed = s.trim().to_string();
+                if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(trimmed)
+                }
+            }
+            None => existing.proxy_endpoint_id.clone(),
+        };
+
+        let is_dev_direct = match req.is_dev_direct {
+            Some(flag) => flag,
+            None => {
+                if backend.is_external_antidetect() {
+                    false
+                } else {
+                    existing.is_dev_direct
+                }
+            }
+        };
+
+        if backend == ExecutionBackend::BuiltinBrowser && !external_profile_provided {
+            external_profile_id = None;
+        }
+
+        validate_split_custody(
+            backend,
+            external_profile_id.as_deref(),
+            &mut proxy_id,
+            is_dev_direct,
+        )?;
+
+        let binding_changed = backend != existing.execution_backend
+            || external_profile_id != existing.external_profile_id
+            || proxy_id != existing.proxy_endpoint_id
+            || is_dev_direct != existing.is_dev_direct;
+
+        let now_str = now.to_rfc3339();
+        let mut conn = self.conn.lock().expect("sqlite mutex poisoned");
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        let persona_exists: Option<String> = tx
+            .query_row(
+                "SELECT id FROM personas WHERE id = ?1",
+                params![persona_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if persona_exists.is_none() {
+            return Err(CoreError::NotFound(format!(
+                "persona '{persona_id}' not found"
+            )));
+        }
+
+        if let Some(ref pid) = proxy_id {
+            let proxy_exists: Option<String> = tx
+                .query_row(
+                    "SELECT id FROM proxy_endpoints WHERE id = ?1",
+                    params![pid],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if proxy_exists.is_none() {
+                return Err(CoreError::NotFound(format!(
+                    "proxy endpoint '{pid}' not found"
+                )));
+            }
+            let conflict: Option<String> = tx
+                .query_row(
+                    "SELECT id FROM channel_accounts
+                     WHERE proxy_endpoint_id = ?1 AND status != 'archived' AND id != ?2 LIMIT 1",
+                    params![pid, id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if let Some(other) = conflict {
+                return Err(CoreError::Conflict(format!(
+                    "proxy endpoint '{pid}' is already exclusively bound to channel account '{other}'"
+                )));
+            }
+        }
+
+        if is_dev_direct {
+            let conflict: Option<String> = tx
+                .query_row(
+                    "SELECT id FROM channel_accounts
+                     WHERE is_dev_direct = 1 AND status != 'archived' AND id != ?1 LIMIT 1",
+                    params![id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if let Some(other) = conflict {
+                return Err(CoreError::Conflict(format!(
+                    "only a single dev_direct channel account is permitted; already used by '{other}'"
+                )));
+            }
+        }
+
+        if let Some(ref ext_id) = external_profile_id {
+            let conflict: Option<String> = tx
+                .query_row(
+                    "SELECT id FROM channel_accounts
+                     WHERE execution_backend = ?1 AND external_profile_id = ?2
+                       AND status != 'archived' AND id != ?3 LIMIT 1",
+                    params![backend.as_str(), ext_id, id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if let Some(other) = conflict {
+                return Err(CoreError::Conflict(format!(
+                    "external_profile_id '{ext_id}' on {} is already bound to channel account '{other}'",
+                    backend.as_str()
+                )));
+            }
+        }
+
+        let update_res = if binding_changed {
+            tx.execute(
+                "UPDATE channel_accounts
+                 SET display_name = ?1, persona_id = ?2, execution_backend = ?3,
+                     external_profile_id = ?4, proxy_endpoint_id = ?5, is_dev_direct = ?6,
+                     last_preflight_at = NULL, last_preflight_status = NULL,
+                     last_preflight_report_json = NULL, last_egress_ip = NULL,
+                     last_fingerprint_hash = NULL, updated_at = ?7
+                 WHERE id = ?8",
+                params![
+                    display_name,
+                    persona_id,
+                    backend.as_str(),
+                    external_profile_id,
+                    proxy_id,
+                    is_dev_direct as i32,
+                    now_str,
+                    id,
+                ],
+            )
+        } else {
+            tx.execute(
+                "UPDATE channel_accounts
+                 SET display_name = ?1, persona_id = ?2, updated_at = ?3
+                 WHERE id = ?4",
+                params![display_name, persona_id, now_str, id],
+            )
+        };
+
+        match update_res {
+            Ok(_) => {}
+            Err(rusqlite::Error::SqliteFailure(err, _))
+                if err.code == rusqlite::ErrorCode::ConstraintViolation =>
+            {
+                return Err(CoreError::Conflict(
+                    "exclusive proxy, external_profile_id, or single dev_direct constraint violated"
+                        .to_string(),
+                ));
+            }
+            Err(e) => return Err(CoreError::from(e)),
+        }
+
+        tx.commit()?;
+        drop(conn);
+        self.get_account(id)
+    }
+
+    pub fn save_account_preflight(
+        &self,
+        account_id: &str,
+        report: &EnvironmentPreflightReport,
+    ) -> Result<ChannelAccount, CoreError> {
+        let report_json = serde_json::to_string(report)?;
+        let checked_at_str = report.checked_at.to_rfc3339();
+        let history_id = Uuid::new_v4().to_string();
+
+        {
+            let mut conn = self.conn.lock().expect("sqlite mutex poisoned");
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let affected = tx.execute(
+                "UPDATE channel_accounts
+                 SET last_preflight_at = ?1,
+                     last_preflight_status = ?2,
+                     last_preflight_report_json = ?3,
+                     last_egress_ip = ?4,
+                     last_fingerprint_hash = ?5,
+                     updated_at = ?1
+                 WHERE id = ?6",
+                params![
+                    checked_at_str,
+                    report.status.as_str(),
+                    report_json,
+                    report.observed_egress_ip,
+                    report.fingerprint_hash,
+                    account_id,
+                ],
+            )?;
+            if affected == 0 {
+                return Err(CoreError::NotFound(format!(
+                    "channel account '{account_id}' not found"
+                )));
+            }
+            tx.execute(
+                "INSERT INTO preflight_history (id, account_id, status, report_json, checked_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![
+                    history_id,
+                    account_id,
+                    report.status.as_str(),
+                    report_json,
+                    checked_at_str,
+                ],
+            )?;
+            tx.commit()?;
+        }
+
+        self.get_account(account_id)
+    }
+
+    pub fn list_sibling_preflight_snapshots(
+        &self,
+        exclude_account_id: &str,
+    ) -> Result<Vec<SiblingPreflightSnapshot>, CoreError> {
+        let conn = self.conn.lock().expect("sqlite mutex poisoned");
+        let mut stmt = conn.prepare(
+            "SELECT id, display_name, execution_backend, is_dev_direct,
+                    last_egress_ip, last_fingerprint_hash
+             FROM channel_accounts
+             WHERE id != ?1 AND status != 'archived'",
+        )?;
+        let rows = stmt.query_map(params![exclude_account_id], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, i32>(3)? != 0,
+                row.get::<_, Option<String>>(4)?,
+                row.get::<_, Option<String>>(5)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            let (id, display_name, backend_str, is_dev_direct, last_egress_ip, last_fp) = r?;
+            out.push(SiblingPreflightSnapshot {
+                account_id: id,
+                display_name,
+                execution_backend: ExecutionBackend::from_str(&backend_str)?,
+                is_dev_direct,
+                last_egress_ip,
+                last_fingerprint_hash: last_fp,
+            });
+        }
+        Ok(out)
     }
 
     pub fn get_account_storage_state(&self, account_id: &str) -> Result<Option<Value>, CoreError> {
@@ -794,7 +1485,10 @@ impl Store {
                 "channel account '{account_id}' not found"
             ))),
             Some(None) => Ok(None),
-            Some(Some(bytes)) => Ok(Some(self.vault.decrypt_json(&bytes)?)),
+            Some(Some(bytes)) => {
+                let vault = self.require_vault()?;
+                Ok(Some(vault.decrypt_json(&bytes)?))
+            }
         }
     }
 
@@ -804,7 +1498,8 @@ impl Store {
         storage_state: &Value,
         now: DateTime<Utc>,
     ) -> Result<(), CoreError> {
-        let ciphertext = self.vault.encrypt_json(storage_state)?;
+        let vault = self.require_vault()?;
+        let ciphertext = vault.encrypt_json(storage_state)?;
         let conn = self.conn.lock().expect("sqlite mutex poisoned");
         let affected = conn.execute(
             "UPDATE channel_accounts SET storage_state_ciphertext = ?1, updated_at = ?2 WHERE id = ?3",
@@ -872,9 +1567,10 @@ impl Store {
     ) -> Result<Vec<ChannelAccount>, CoreError> {
         let conn = self.conn.lock().expect("sqlite mutex poisoned");
         let mut stmt = conn.prepare(
-            "SELECT id, persona_id, platform, display_name, status, proxy_endpoint_id,
-                    is_dev_direct, quarantine_reason, last_canary_at, last_canary_ok,
-                    last_canary_details, created_at, updated_at
+            "SELECT id, persona_id, platform, display_name, status, execution_backend,
+                    external_profile_id, proxy_endpoint_id, is_dev_direct, quarantine_reason,
+                    last_canary_at, last_canary_ok, last_canary_details, last_preflight_at,
+                    last_preflight_status, last_preflight_report_json, created_at, updated_at
              FROM channel_accounts
              WHERE status = 'active' AND (last_canary_at IS NULL OR last_canary_at <= ?1)
              ORDER BY COALESCE(last_canary_at, '') ASC",
@@ -885,6 +1581,371 @@ impl Store {
             out.push(r??);
         }
         Ok(out)
+    }
+
+    // --- App Settings (AEAD encrypted API keys at rest) ---
+
+    pub fn load_app_settings(
+        &self,
+    ) -> Result<(StoredAppSettings, StoredAppSettingsSecrets), CoreError> {
+        let conn = self.conn.lock().expect("sqlite mutex poisoned");
+        let row: Option<(String, Option<Vec<u8>>)> = conn
+            .query_row(
+                "SELECT settings_json, api_keys_ciphertext FROM app_settings WHERE id = 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        drop(conn);
+
+        match row {
+            None => Ok((StoredAppSettings::default(), StoredAppSettingsSecrets::default())),
+            Some((settings_json, cipher_opt)) => {
+                let settings: StoredAppSettings = serde_json::from_str(&settings_json)?;
+                let secrets = match cipher_opt {
+                    Some(blob) => {
+                        let vault = self.require_vault()?;
+                        vault.decrypt_json::<StoredAppSettingsSecrets>(&blob)?
+                    }
+                    None => StoredAppSettingsSecrets::default(),
+                };
+                Ok((settings, secrets))
+            }
+        }
+    }
+
+    pub fn save_app_settings(
+        &self,
+        settings: &StoredAppSettings,
+        secrets: &StoredAppSettingsSecrets,
+        now: DateTime<Utc>,
+    ) -> Result<(), CoreError> {
+        let settings_json = serde_json::to_string(settings)?;
+        let has_any_secret = secrets.simple_api_key.is_some()
+            || secrets.canonical_api_key.is_some()
+            || secrets.variant_api_key.is_some()
+            || secrets.embedding_api_key.is_some()
+            || secrets.image_api_key.is_some();
+        let ciphertext = if has_any_secret {
+            let vault = self.require_vault()?;
+            Some(vault.encrypt_json(secrets)?)
+        } else {
+            None
+        };
+
+        let mut conn = self.conn.lock().expect("sqlite mutex poisoned");
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "INSERT INTO app_settings (id, settings_json, api_keys_ciphertext, updated_at)
+             VALUES (1, ?1, ?2, ?3)
+             ON CONFLICT(id) DO UPDATE SET
+               settings_json = excluded.settings_json,
+               api_keys_ciphertext = excluded.api_keys_ciphertext,
+               updated_at = excluded.updated_at",
+            params![settings_json, ciphertext, now.to_rfc3339()],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    // --- Declarative Signed Adapter Packs & Rollback State Machine ---
+
+    pub fn get_active_adapter_pack(&self) -> Result<AdapterPack, CoreError> {
+        let conn = self.conn.lock().expect("sqlite mutex poisoned");
+        let payload_json: Option<String> = conn
+            .query_row(
+                "SELECT payload_json FROM adapter_packs WHERE is_active = 1 LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        match payload_json {
+            Some(raw) => serde_json::from_str(&raw).map_err(CoreError::from),
+            None => Ok(crate::adapter_pack::bundled_baseline_pack()),
+        }
+    }
+
+    pub fn get_adapter_pack_state(&self) -> Result<AdapterPackStateResponse, CoreError> {
+        struct AdapterPackRow {
+            version: String,
+            platform: String,
+            status: String,
+            key_id: String,
+            signature_verified: bool,
+            activated_at: String,
+            is_active: bool,
+            is_known_good: bool,
+        }
+
+        let conn = self.conn.lock().expect("sqlite mutex poisoned");
+        let mut stmt = conn.prepare(
+            "SELECT version, platform, status, key_id, signature_verified, activated_at,
+                    is_active, is_known_good
+             FROM adapter_packs
+             ORDER BY sort_seq DESC",
+        )?;
+        let rows: Vec<AdapterPackRow> = stmt
+            .query_map([], |r| {
+                Ok(AdapterPackRow {
+                    version: r.get(0)?,
+                    platform: r.get(1)?,
+                    status: r.get(2)?,
+                    key_id: r.get(3)?,
+                    signature_verified: r.get::<_, i32>(4)? != 0,
+                    activated_at: r.get(5)?,
+                    is_active: r.get::<_, i32>(6)? != 0,
+                    is_known_good: r.get::<_, i32>(7)? != 0,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        drop(stmt);
+
+        let consecutive: u32 = conn
+            .query_row(
+                "SELECT value FROM metadata WHERE key = ?1",
+                params![ADAPTER_CONSECUTIVE_BROKEN_META_KEY],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0);
+        let rollback_threshold: u32 = conn
+            .query_row(
+                "SELECT value FROM metadata WHERE key = ?1",
+                params![ADAPTER_ROLLBACK_THRESHOLD_META_KEY],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(DEFAULT_ROLLBACK_THRESHOLD);
+
+        let mut active_row = None;
+        let mut previous_known_good: Option<String> = None;
+        let mut history = Vec::with_capacity(rows.len());
+
+        for row in &rows {
+            let status = AdapterPackStatus::from_str(&row.status)?;
+            let activated_at = parse_dt(&row.activated_at)?;
+            if row.is_active {
+                active_row = Some((
+                    row.version.clone(),
+                    Platform::from_str(&row.platform)?,
+                    status,
+                    row.signature_verified,
+                    activated_at,
+                ));
+            } else if row.is_known_good && previous_known_good.is_none() {
+                previous_known_good = Some(row.version.clone());
+            }
+            history.push(AdapterPackHistoryItem {
+                version: row.version.clone(),
+                status,
+                key_id: row.key_id.clone(),
+                signature_verified: row.signature_verified,
+                activated_at,
+            });
+        }
+
+        let (active_version, platform, status, signature_verified, updated_at) = active_row
+            .unwrap_or_else(|| {
+                (
+                    BUNDLED_BASELINE_VERSION.to_string(),
+                    Platform::Xiaohongshu,
+                    AdapterPackStatus::BundledBaseline,
+                    true,
+                    Utc::now(),
+                )
+            });
+
+        Ok(AdapterPackStateResponse {
+            platform,
+            active_version,
+            status,
+            bundled_baseline_version: BUNDLED_BASELINE_VERSION.to_string(),
+            previous_known_good_version: previous_known_good,
+            consecutive_selector_broken: consecutive,
+            rollback_threshold,
+            signature_verified,
+            updated_at,
+            history,
+        })
+    }
+
+    pub fn activate_adapter_pack(
+        &self,
+        envelope: &SignedAdapterPackEnvelope,
+        now: DateTime<Utc>,
+    ) -> Result<AdapterPackStateResponse, CoreError> {
+        let now_str = now.to_rfc3339();
+        let payload_json = serde_json::to_string(&envelope.payload)?;
+        {
+            let mut conn = self.conn.lock().expect("sqlite mutex poisoned");
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let next_seq: i64 = tx.query_row(
+                "SELECT COALESCE(MAX(sort_seq), 0) + 1 FROM adapter_packs",
+                [],
+                |r| r.get(0),
+            )?;
+            tx.execute("UPDATE adapter_packs SET is_active = 0 WHERE is_active = 1", [])?;
+            let status = if envelope.payload.version == BUNDLED_BASELINE_VERSION {
+                AdapterPackStatus::BundledBaseline
+            } else {
+                AdapterPackStatus::Active
+            };
+            let is_known_good = if status == AdapterPackStatus::BundledBaseline {
+                1
+            } else {
+                0
+            };
+            tx.execute(
+                "INSERT INTO adapter_packs
+                 (version, platform, status, key_id, signature_verified, payload_json,
+                  signature_base64, activated_at, is_active, is_known_good, sort_seq)
+                 VALUES (?1, ?2, ?3, ?4, 1, ?5, ?6, ?7, 1, ?8, ?9)
+                 ON CONFLICT(version) DO UPDATE SET
+                   status = excluded.status,
+                   key_id = excluded.key_id,
+                   signature_verified = 1,
+                   payload_json = excluded.payload_json,
+                   signature_base64 = excluded.signature_base64,
+                   activated_at = excluded.activated_at,
+                   is_active = 1,
+                   sort_seq = excluded.sort_seq",
+                params![
+                    envelope.payload.version,
+                    envelope.payload.platform.as_str(),
+                    status.as_str(),
+                    envelope.key_id,
+                    payload_json,
+                    envelope.signature_base64,
+                    now_str,
+                    is_known_good,
+                    next_seq,
+                ],
+            )?;
+            tx.execute(
+                "INSERT INTO metadata (key, value) VALUES (?1, '0')
+                 ON CONFLICT(key) DO UPDATE SET value = '0'",
+                params![ADAPTER_CONSECUTIVE_BROKEN_META_KEY],
+            )?;
+            tx.commit()?;
+        }
+        self.get_adapter_pack_state()
+    }
+
+    /// Updates consecutive `selector_broken` tracking after a Canary Probe.
+    /// Returns `Ok(Some((from_version, to_version)))` when auto-rollback triggers.
+    pub fn record_adapter_pack_canary_outcome(
+        &self,
+        selector_broken: bool,
+        now: DateTime<Utc>,
+    ) -> Result<Option<(String, String)>, CoreError> {
+        let now_str = now.to_rfc3339();
+        let mut conn = self.conn.lock().expect("sqlite mutex poisoned");
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        let active: Option<(String, String)> = tx
+            .query_row(
+                "SELECT version, status FROM adapter_packs WHERE is_active = 1 LIMIT 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let Some((active_version, active_status)) = active else {
+            tx.commit()?;
+            return Ok(None);
+        };
+
+        if !selector_broken {
+            tx.execute(
+                "INSERT INTO metadata (key, value) VALUES (?1, '0')
+                 ON CONFLICT(key) DO UPDATE SET value = '0'",
+                params![ADAPTER_CONSECUTIVE_BROKEN_META_KEY],
+            )?;
+            tx.execute(
+                "UPDATE adapter_packs SET is_known_good = 1 WHERE version = ?1",
+                params![active_version],
+            )?;
+            tx.commit()?;
+            return Ok(None);
+        }
+
+        if active_status == AdapterPackStatus::BundledBaseline.as_str() {
+            tx.commit()?;
+            return Ok(None);
+        }
+
+        let current_count: u32 = tx
+            .query_row(
+                "SELECT value FROM metadata WHERE key = ?1",
+                params![ADAPTER_CONSECUTIVE_BROKEN_META_KEY],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0);
+        let threshold: u32 = tx
+            .query_row(
+                "SELECT value FROM metadata WHERE key = ?1",
+                params![ADAPTER_ROLLBACK_THRESHOLD_META_KEY],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(DEFAULT_ROLLBACK_THRESHOLD);
+
+        let next_count = current_count + 1;
+        if next_count < threshold {
+            tx.execute(
+                "INSERT INTO metadata (key, value) VALUES (?1, ?2)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![ADAPTER_CONSECUTIVE_BROKEN_META_KEY, next_count.to_string()],
+            )?;
+            tx.commit()?;
+            return Ok(None);
+        }
+
+        let target_version = find_rollback_target_tx(&tx, &active_version)?;
+        let Some(to_version) = target_version else {
+            tx.commit()?;
+            return Ok(None);
+        };
+
+        perform_rollback_tx(&tx, &active_version, &to_version, &now_str)?;
+        tx.commit()?;
+        Ok(Some((active_version, to_version)))
+    }
+
+    pub fn rollback_adapter_pack(
+        &self,
+        now: DateTime<Utc>,
+    ) -> Result<(String, String, AdapterPackStateResponse), CoreError> {
+        let now_str = now.to_rfc3339();
+        let (from_version, to_version) = {
+            let mut conn = self.conn.lock().expect("sqlite mutex poisoned");
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let active: Option<String> = tx
+                .query_row(
+                    "SELECT version FROM adapter_packs WHERE is_active = 1 LIMIT 1",
+                    [],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let from_version = active.ok_or_else(|| {
+                CoreError::NotFound("no active adapter pack found".to_string())
+            })?;
+            let to_version = find_rollback_target_tx(&tx, &from_version)?.ok_or_else(|| {
+                CoreError::Validation(
+                    "当前已在内置基线规则包，没有可回滚的更早可用版本".to_string(),
+                )
+            })?;
+            perform_rollback_tx(&tx, &from_version, &to_version, &now_str)?;
+            tx.commit()?;
+            (from_version, to_version)
+        };
+
+        let state = self.get_adapter_pack_state()?;
+        Ok((from_version, to_version, state))
     }
 
     // --- Briefs ---
@@ -1775,20 +2836,135 @@ fn map_persona_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Result<Persona, 
     })())
 }
 
+fn validate_split_custody(
+    backend: ExecutionBackend,
+    external_profile_id: Option<&str>,
+    proxy_id: &mut Option<String>,
+    is_dev_direct: bool,
+) -> Result<(), CoreError> {
+    match backend {
+        ExecutionBackend::BuiltinBrowser => {
+            if external_profile_id.is_some() {
+                return Err(CoreError::Validation(
+                    "builtin_browser account must not specify external_profile_id".to_string(),
+                ));
+            }
+            if is_dev_direct && proxy_id.is_some() {
+                return Err(CoreError::Validation(
+                    "dev_direct account must not specify a proxy_endpoint_id".to_string(),
+                ));
+            }
+            if !is_dev_direct && proxy_id.is_none() {
+                return Err(CoreError::Validation(
+                    "non-dev_direct builtin_browser channel account requires an exclusive proxy_endpoint_id (ADR-0003)"
+                        .to_string(),
+                ));
+            }
+            Ok(())
+        }
+        ExecutionBackend::Adspower | ExecutionBackend::Bitbrowser => {
+            if external_profile_id.is_none() {
+                return Err(CoreError::Validation(format!(
+                    "{} execution backend requires a non-empty external_profile_id",
+                    backend.as_str()
+                )));
+            }
+            if is_dev_direct {
+                return Err(CoreError::Validation(format!(
+                    "{} execution backend does not allow is_dev_direct = true",
+                    backend.as_str()
+                )));
+            }
+            // External antidetect browser owns proxy routing; clear Rust-side proxy binding.
+            *proxy_id = None;
+            Ok(())
+        }
+    }
+}
+
+fn find_rollback_target_tx(
+    tx: &rusqlite::Transaction<'_>,
+    active_version: &str,
+) -> Result<Option<String>, CoreError> {
+    let prev_good: Option<String> = tx
+        .query_row(
+            "SELECT version FROM adapter_packs
+             WHERE version != ?1 AND is_known_good = 1
+             ORDER BY sort_seq DESC LIMIT 1",
+            params![active_version],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if prev_good.is_some() {
+        return Ok(prev_good);
+    }
+    let baseline: Option<String> = tx
+        .query_row(
+            "SELECT version FROM adapter_packs
+             WHERE version != ?1 AND version = ?2
+             LIMIT 1",
+            params![active_version, BUNDLED_BASELINE_VERSION],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(baseline)
+}
+
+fn perform_rollback_tx(
+    tx: &rusqlite::Transaction<'_>,
+    from_version: &str,
+    to_version: &str,
+    now_str: &str,
+) -> Result<(), CoreError> {
+    let next_seq: i64 = tx.query_row(
+        "SELECT COALESCE(MAX(sort_seq), 0) + 1 FROM adapter_packs",
+        [],
+        |r| r.get(0),
+    )?;
+    tx.execute(
+        "UPDATE adapter_packs
+         SET is_active = 0, status = ?1
+         WHERE version = ?2",
+        params![AdapterPackStatus::RolledBack.as_str(), from_version],
+    )?;
+    let restored_status = if to_version == BUNDLED_BASELINE_VERSION {
+        AdapterPackStatus::BundledBaseline
+    } else {
+        AdapterPackStatus::Active
+    };
+    tx.execute(
+        "UPDATE adapter_packs
+         SET is_active = 1, status = ?1, activated_at = ?2, sort_seq = ?3
+         WHERE version = ?4",
+        params![restored_status.as_str(), now_str, next_seq, to_version],
+    )?;
+    tx.execute(
+        "INSERT INTO metadata (key, value) VALUES (?1, '0')
+         ON CONFLICT(key) DO UPDATE SET value = '0'",
+        params![ADAPTER_CONSECUTIVE_BROKEN_META_KEY],
+    )?;
+    Ok(())
+}
+
 fn map_account_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Result<ChannelAccount, CoreError>> {
     let id: String = row.get(0)?;
     let persona_id: String = row.get(1)?;
     let platform: String = row.get(2)?;
     let display_name: String = row.get(3)?;
     let status: String = row.get(4)?;
-    let proxy_endpoint_id: Option<String> = row.get(5)?;
-    let is_dev_direct: i32 = row.get(6)?;
-    let quarantine_reason: Option<String> = row.get(7)?;
-    let last_canary_at: Option<String> = row.get(8)?;
-    let last_canary_ok: Option<i32> = row.get(9)?;
-    let last_canary_details: Option<String> = row.get(10)?;
-    let created_at: String = row.get(11)?;
-    let updated_at: String = row.get(12)?;
+    let execution_backend: String = row.get(5)?;
+    let external_profile_id: Option<String> = row.get(6)?;
+    let proxy_endpoint_id: Option<String> = row.get(7)?;
+    let is_dev_direct: i32 = row.get(8)?;
+    let quarantine_reason: Option<String> = row.get(9)?;
+    let last_canary_at: Option<String> = row.get(10)?;
+    let last_canary_ok: Option<i32> = row.get(11)?;
+    let last_canary_details: Option<String> = row.get(12)?;
+    let last_preflight_at: Option<String> = row.get(13)?;
+    let last_preflight_status: Option<String> = row.get(14)?;
+    let last_preflight_report_json: Option<String> = row.get(15)?;
+    let created_at: String = row.get(16)?;
+    let updated_at: String = row.get(17)?;
 
     Ok((|| {
         Ok(ChannelAccount {
@@ -1797,12 +2973,23 @@ fn map_account_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Result<ChannelAc
             platform: Platform::from_str(&platform)?,
             display_name,
             status: ChannelAccountStatus::from_str(&status)?,
+            execution_backend: ExecutionBackend::from_str(&execution_backend)?,
+            external_profile_id,
             proxy_endpoint_id,
             is_dev_direct: is_dev_direct != 0,
             quarantine_reason,
             last_canary_at: last_canary_at.as_deref().map(parse_dt).transpose()?,
             last_canary_ok: last_canary_ok.map(|v| v != 0),
             last_canary_details,
+            last_preflight_at: last_preflight_at.as_deref().map(parse_dt).transpose()?,
+            last_preflight_status: last_preflight_status
+                .as_deref()
+                .map(EnvironmentPreflightStatus::from_str)
+                .transpose()?,
+            last_preflight_report: last_preflight_report_json
+                .as_deref()
+                .map(serde_json::from_str::<EnvironmentPreflightReport>)
+                .transpose()?,
             created_at: parse_dt(&created_at)?,
             updated_at: parse_dt(&updated_at)?,
         })

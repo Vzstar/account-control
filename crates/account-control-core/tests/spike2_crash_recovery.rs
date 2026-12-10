@@ -21,8 +21,9 @@ use account_control_core::domain::{
     build_idempotency_key, BrowserOperation, BrowserRunnerRequest, BrowserRunnerResponse,
     CardKind, CardRenderRequest, CardRenderResponse, CardSpec, ChannelAccountStatus,
     CreateBriefRequest, CreateChannelAccountRequest, CreatePersonaRequest, CreateProxyRequest,
-    DraftDeliveryStatus, PersonaStyleConfig, Platform, PlatformRendition, ProxyScheme,
-    ReconcileStatus, RenderedCardFile, TemplateId, VariantStatus,
+    DraftDeliveryStatus, EnvironmentPreflightProbeOutput, ExecutionBackend, PersonaStyleConfig,
+    Platform, PlatformRendition, ProxyScheme, ReconcileStatus, RenderedCardFile, TemplateId,
+    VariantStatus,
 };
 use account_control_core::error::CoreError;
 use account_control_core::orchestrator::{Orchestrator, OrchestratorConfig};
@@ -54,6 +55,7 @@ impl BrowserRunner for Spike2BrowserDouble {
                         remote_draft_id: Some("xhs_crash_recovered_draft".to_string()),
                         reconcile_status: Some(ReconcileStatus::Found),
                         canary_checks: None,
+                        preflight_probe: None,
                         error: None,
                     })
                 } else {
@@ -63,6 +65,7 @@ impl BrowserRunner for Spike2BrowserDouble {
                         remote_draft_id: None,
                         reconcile_status: Some(ReconcileStatus::Absent),
                         canary_checks: None,
+                        preflight_probe: None,
                         error: None,
                     })
                 }
@@ -75,15 +78,39 @@ impl BrowserRunner for Spike2BrowserDouble {
                     remote_draft_id: Some("xhs_retried_after_absent".to_string()),
                     reconcile_status: None,
                     canary_checks: None,
+                    preflight_probe: None,
                     error: None,
                 })
             }
+            BrowserOperation::EnvironmentPreflight => Ok(BrowserRunnerResponse {
+                ok: true,
+                updated_storage_state: None,
+                remote_draft_id: None,
+                reconcile_status: None,
+                canary_checks: None,
+                preflight_probe: Some(EnvironmentPreflightProbeOutput {
+                    proxy_reachable: true,
+                    proxy_latency_ms: Some(120),
+                    observed_egress_ip: Some("198.51.100.10".to_string()),
+                    observed_geo_country: Some("CN".to_string()),
+                    observed_geo_timezone: Some("Asia/Shanghai".to_string()),
+                    datacenter_ip: Some(false),
+                    webrtc_ips: vec!["198.51.100.10".to_string()],
+                    webdriver_detected: false,
+                    browser_timezone: Some("Asia/Shanghai".to_string()),
+                    browser_locale: Some("zh-CN".to_string()),
+                    fingerprint_hash: Some(format!("fp-{}", req.account_id)),
+                    proxy_error: None,
+                }),
+                error: None,
+            }),
             _ => Ok(BrowserRunnerResponse {
                 ok: true,
                 updated_storage_state: None,
                 remote_draft_id: None,
                 reconcile_status: None,
                 canary_checks: None,
+                preflight_probe: None,
                 error: None,
             }),
         }
@@ -151,6 +178,8 @@ async fn spike2_os_process_kill_recovery_benchmark() {
                     persona_id: persona.id.clone(),
                     platform: Platform::Xiaohongshu,
                     display_name: format!("Spike2-Account-{trial}"),
+                    execution_backend: ExecutionBackend::BuiltinBrowser,
+                    external_profile_id: None,
                     proxy_endpoint_id: Some(proxy.id.clone()),
                     is_dev_direct: false,
                 },
@@ -337,6 +366,8 @@ async fn spike2_os_process_kill_recovery_benchmark() {
                 dedup_thresholds: Default::default(),
                 alert_webhook_url: None,
                 worker_id: "spike2-recovery-node".to_string(),
+                preflight_validity_hours: 24,
+                enforce_preflight_before_exec: true,
             },
         );
 
