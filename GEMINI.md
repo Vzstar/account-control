@@ -4,7 +4,7 @@ Multi-account Xiaohongshu content production and draft-first delivery system (Ru
 
 ## Verify
 - Run full gate: `powershell -ExecutionPolicy Bypass -File scripts/verify.ps1` (prepends `.cargo\bin` and WinLibs `mingw64\bin`, then runs `python scripts/arch_lint.py`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, and `pnpm --dir web build && pnpm --dir web typecheck && pnpm --dir web test`).
-- Formal delivery protocol check (5/5 invariants): `python .agents/skills/verify-delivery-protocol/scripts/model_check.py` (see `.agents/skills/verify-delivery-protocol/SKILL.md`).
+- Run `python .agents/skills/verify-delivery-protocol/scripts/model_check.py` to check the delivery protocol. The [model guide](.agents/skills/verify-delivery-protocol/SKILL.md) lists the properties, counterexamples, and model bounds.
 - Isolated Playwright E2E console harness: `.agents/skills/verify-account-control/SKILL.md` (`scripts/verify-ctl.mjs`).
 - Stage Windows desktop runtime resources (`node.exe`, `sidecar.cjs`, native modules, offline Noto Sans SC `.otf` fonts) and optionally build the Windows x64 NSIS installer: `powershell -ExecutionPolicy Bypass -File scripts/stage-desktop-resources.ps1 -FontDir <font_dir> -BuildNsis` (Tauri auto-fetches portable NSIS into `%LOCALAPPDATA%\tauri\NSIS` without requiring admin UAC).
 
@@ -17,5 +17,6 @@ Multi-account Xiaohongshu content production and draft-first delivery system (Ru
 
 ## Current Status (2026-12-10)
 - Branch `feat/phase1-5-tauri-desktop-client` (PR #1) includes Phase 1.5, post-install runtime fixes, formal delivery protocol hardening (`56ba02d`), console Rust-regex compliance save fix (`2c4697f`), and project verification skills (`.agents/skills/verify-account-control/` + `.agents/skills/verify-delivery-protocol/`).
-- Local verification is green (`scripts/verify.ps1`: 37/37 Rust tests, 27/27 web/sidecar tests; `verify-delivery-protocol`: 5/5 formal invariants PASS; `verify-account-control`: 5/5 E2E features PASS).
+- Desktop and standalone service processes take an exclusive lock on their data directory before opening the database. A second desktop launch using the same directory requests activation of the first window.
+- To migrate an old encrypted database, supply its original `ACCOUNT_CONTROL_MASTER_KEY` if the Windows credential store cannot unlock it. Both launch paths verify legacy ciphertext before writing a vault sentinel. The desktop enters recovery if no key matches. The standalone service exits before opening its HTTP listener.
 - Existing local NSIS installer (`target/release/bundle/nsis/AccountControl_0.1.0_x64-setup.exe`, `55.11 MiB`) and Docker Compose images predate `56ba02d`/`2c4697f` and can be rebuilt if updated local binaries/containers are needed.

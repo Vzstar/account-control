@@ -15,6 +15,7 @@ import {
   DEFAULT_XHS_ADAPTER_PACK,
   classifyApiPayload,
   classifyPageSignals,
+  connectOverCdpSession,
   executeBrowserRequest,
   parseBrowserRunnerRequest,
   resolveAdapterPack,
@@ -565,8 +566,8 @@ describe('migrated Xiaohongshu browser operations (builtin_browser)', () => {
 });
 
 describe('environment_preflight probe', () => {
-  it('collects egress IP, latency, timezone, locale, webdriver, WebRTC IPs, and fingerprint hash', async () => {
-    const resp = await runBrowser({
+  function runEgressProbe(): Promise<BrowserRunnerResponse> {
+    return runBrowser({
       operation: 'environment_preflight',
       account_id: randomUUID(),
       platform: 'xiaohongshu',
@@ -578,6 +579,10 @@ describe('environment_preflight probe', () => {
       proxy: null,
       storage_state: null,
     });
+  }
+
+  it('collects egress IP, latency, timezone, locale, webdriver, WebRTC IPs, and fingerprint hash', async () => {
+    const resp = await runEgressProbe();
 
     expect(resp.ok).toBe(true);
     expect(resp.error).toBeNull();
@@ -599,6 +604,69 @@ describe('environment_preflight probe', () => {
     expect(typeof probe?.webdriver_detected).toBe('boolean');
     expect(Array.isArray(probe?.webrtc_ips)).toBe(true);
     expect(probe?.fingerprint_hash).toMatch(/^[a-f0-9]{64}$/);
+  });
+
+  it.each([
+    { name: 'empty response', payload: '', status: 200 },
+    { name: 'HTML instead of an address', payload: '<html>Unavailable</html>', status: 200 },
+    { name: 'missing address', payload: { countryCode: 'JP' }, status: 200 },
+    { name: 'whitespace address', payload: { ip: ' \t ' }, status: 200 },
+    { name: 'malformed IPv4', payload: { ip: '999.0.0.1' }, status: 200 },
+    { name: 'malformed IPv6', payload: 'deadbeef', status: 200 },
+    { name: 'scoped IPv6', payload: { ip: 'fe80::1%eth0' }, status: 200 },
+    {
+      name: 'failed response with query echo',
+      payload: { status: 'fail', query: '203.0.113.42' },
+      status: 200,
+    },
+    {
+      name: 'false success flag with IP',
+      payload: { success: false, ip: '203.0.113.42' },
+      status: 200,
+    },
+    {
+      name: 'false ok flag with IP',
+      payload: { ok: false, ip: '203.0.113.42' },
+      status: 200,
+    },
+    {
+      name: 'error response with IP',
+      payload: { error: { title: 'Unavailable' }, ip: '203.0.113.42' },
+      status: 200,
+    },
+    {
+      name: 'business error status with IP',
+      payload: { status: 429, ip: '203.0.113.42' },
+      status: 200,
+    },
+    { name: 'non-success HTTP status', payload: { ip: '203.0.113.42' }, status: 300 },
+  ])('rejects $name from the configured probe', async ({ payload, status }) => {
+    mockXhs.reset({ egressProbeStatus: status, egressProbePayload: payload });
+    const resp = await runEgressProbe();
+
+    expect(resp.ok).toBe(true);
+    expect(resp.preflight_probe?.proxy_reachable).toBe(false);
+    expect(resp.preflight_probe?.proxy_error).toBeTruthy();
+    if (status !== 200) {
+      expect(resp.preflight_probe?.proxy_error).toContain(`HTTP ${status}`);
+    }
+    expect(resp.preflight_probe?.observed_egress_ip).toBeNull();
+    expect(resp.preflight_probe?.observed_geo_country).toBeNull();
+    expect(resp.preflight_probe?.observed_geo_timezone).toBeNull();
+    expect(resp.preflight_probe?.datacenter_ip).toBeNull();
+  });
+
+  it.each([
+    { payload: ' 203.0.113.42 ', ip: '203.0.113.42' },
+    { payload: ' 2001:DB8::42 ', ip: '2001:DB8::42' },
+    { payload: { status: 'success', query: '2001:DB8::42' }, ip: '2001:DB8::42' },
+  ])('accepts a valid probe address $ip', async ({ payload, ip }) => {
+    mockXhs.reset({ egressProbePayload: payload });
+    const resp = await runEgressProbe();
+
+    expect(resp.preflight_probe?.proxy_reachable).toBe(true);
+    expect(resp.preflight_probe?.proxy_error).toBeNull();
+    expect(resp.preflight_probe?.observed_egress_ip).toBe(ip);
   });
 
   it('reports proxy_reachable=false with proxy_error when proxy or probe is unreachable', async () => {
@@ -624,6 +692,20 @@ describe('environment_preflight probe', () => {
 });
 
 describe('external antidetect backends over real CDP (adspower & bitbrowser)', () => {
+  it('discovers the browser WebSocket via an HTTP CDP endpoint', async () => {
+    const host = new URL(mockAntidetect.cdpWsEndpoint).host;
+    const session = await connectOverCdpSession(`http://${host}`, {
+      backend: 'bitbrowser',
+      timeoutMs: 10_000,
+    });
+    try {
+      await session.page.goto(mockXhs.baseUrl);
+      expect(session.page.url()).toBe(`${mockXhs.baseUrl}/`);
+    } finally {
+      await session.close();
+    }
+  });
+
   it('connects via AdsPower API + connectOverCDP, verifies session, saves draft, and keeps updated_storage_state null', async () => {
     const verifyResp = await runBrowser({
       operation: 'verify_session',
@@ -674,7 +756,7 @@ describe('external antidetect backends over real CDP (adspower & bitbrowser)', (
     expect(mockXhs.drafts[0]?.title).toBe('AdsPower CDP 草稿测试');
   });
 
-  it('connects via BitBrowser API + shared connectOverCDP, verifies session, saves draft, and keeps updated_storage_state null', async () => {
+  it('discovers CDP from the BitBrowser API bare address, verifies session, and saves a draft', async () => {
     const verifyResp = await runBrowser({
       operation: 'verify_session',
       account_id: randomUUID(),

@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, statSync } from 'node:fs';
+import { isIP } from 'node:net';
 import { tmpdir } from 'node:os';
 import { basename, extname, join } from 'node:path';
 import { performance } from 'node:perf_hooks';
@@ -1152,7 +1153,7 @@ async function handleOpenInteractiveSession(
 }
 
 interface ParsedEgressData {
-  ip: string | null;
+  ip: string;
   country: string | null;
   timezone: string | null;
   datacenter: boolean | null;
@@ -1178,53 +1179,66 @@ function firstBooleanField(obj: Record<string, unknown>, keys: readonly string[]
   return null;
 }
 
-function parseEgressProbeBody(rawText: string): ParsedEgressData {
+function isEgressIp(ip: string): boolean {
+  return !ip.includes('%') && isIP(ip) !== 0;
+}
+
+function parseEgressProbeBody(rawText: string): ParsedEgressData | { error: string } {
   const trimmed = rawText.trim();
-  if (!trimmed) {
-    return { ip: null, country: null, timezone: null, datacenter: null };
-  }
-
-  let parsed: unknown = null;
-  try {
-    parsed = JSON.parse(trimmed);
-  } catch {
-    parsed = null;
-  }
-
-  if (isRecord(parsed)) {
-    const ip = firstStringField(parsed, ['ip', 'query', 'ip_address', 'origin']);
-    const country = firstStringField(parsed, [
-      'country',
-      'countryCode',
-      'country_code',
-      'country_name',
-    ]);
-
-    let timezone = firstStringField(parsed, ['timezone', 'time_zone', 'geo_timezone']);
-    if (!timezone && isRecord(parsed.timezone)) {
-      timezone = firstStringField(parsed.timezone, ['id', 'name', 'timezone']);
-    }
-
-    let datacenter = firstBooleanField(parsed, ['datacenter', 'hosting', 'is_datacenter']);
-    if (datacenter === null && isRecord(parsed.security)) {
-      datacenter = firstBooleanField(parsed.security, ['datacenter', 'hosting', 'is_datacenter']);
-    }
-    if (datacenter === null && isRecord(parsed.connection)) {
-      const connType = firstStringField(parsed.connection, ['type']);
-      if (connType && connType.toLowerCase() === 'hosting') {
-        datacenter = true;
-      }
-    }
-
-    return { ip, country, timezone, datacenter };
-  }
-
-  const ipv4OrV6 = /^(?:\d{1,3}(?:\.\d{1,3}){3}|[0-9a-fA-F:]+)$/;
-  if (ipv4OrV6.test(trimmed)) {
+  if (isEgressIp(trimmed)) {
     return { ip: trimmed, country: null, timezone: null, datacenter: null };
   }
 
-  return { ip: null, country: null, timezone: null, datacenter: null };
+  const invalidAddress = { error: '出口探测接口未返回有效的 IPv4 或 IPv6 地址' };
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(trimmed);
+  } catch {
+    return invalidAddress;
+  }
+  if (!isRecord(parsed)) {
+    return invalidAddress;
+  }
+
+  const status = parsed.status;
+  if (
+    parsed.success === false ||
+    parsed.ok === false ||
+    parsed.error ||
+    (typeof status === 'number' && status >= 400) ||
+    (typeof status === 'string' && /^(?:fail(?:ed|ure)?|error)$/i.test(status.trim()))
+  ) {
+    return { error: '出口探测接口返回业务错误' };
+  }
+
+  const ip = firstStringField(parsed, ['ip', 'query', 'ip_address', 'origin']);
+  if (ip === null || !isEgressIp(ip)) {
+    return invalidAddress;
+  }
+
+  const country = firstStringField(parsed, [
+    'country',
+    'countryCode',
+    'country_code',
+    'country_name',
+  ]);
+  let timezone = firstStringField(parsed, ['timezone', 'time_zone', 'geo_timezone']);
+  if (!timezone && isRecord(parsed.timezone)) {
+    timezone = firstStringField(parsed.timezone, ['id', 'name', 'timezone']);
+  }
+
+  let datacenter = firstBooleanField(parsed, ['datacenter', 'hosting', 'is_datacenter']);
+  if (datacenter === null && isRecord(parsed.security)) {
+    datacenter = firstBooleanField(parsed.security, ['datacenter', 'hosting', 'is_datacenter']);
+  }
+  if (datacenter === null && isRecord(parsed.connection)) {
+    const connType = firstStringField(parsed.connection, ['type']);
+    if (connType?.toLowerCase() === 'hosting') {
+      datacenter = true;
+    }
+  }
+
+  return { ip, country, timezone, datacenter };
 }
 
 interface BrowserEnvironmentSnapshot {
@@ -1433,17 +1447,21 @@ async function handleEnvironmentPreflight(
       if (status === 407) {
         proxyReachable = false;
         proxyError = '代理鉴权失败 (HTTP 407)';
-      } else if (!response || status < 200 || status >= 400) {
+      } else if (!response || !response.ok()) {
         proxyReachable = false;
         proxyError = `出口探测接口返回异常状态 HTTP ${status}`;
       } else {
         const rawText = await response.text();
         const parsed = parseEgressProbeBody(rawText);
-        proxyReachable = true;
-        observedEgressIp = parsed.ip;
-        observedGeoCountry = parsed.country;
-        observedGeoTimezone = parsed.timezone;
-        datacenterIp = parsed.datacenter;
+        if ('error' in parsed) {
+          proxyError = parsed.error;
+        } else {
+          proxyReachable = true;
+          observedEgressIp = parsed.ip;
+          observedGeoCountry = parsed.country;
+          observedGeoTimezone = parsed.timezone;
+          datacenterIp = parsed.datacenter;
+        }
       }
     } catch (err: unknown) {
       proxyLatencyMs = Math.max(1, Math.round(performance.now() - startMs));

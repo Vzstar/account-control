@@ -808,6 +808,8 @@ pub struct ChannelAccount {
     pub external_profile_id: Option<String>,
     pub proxy_endpoint_id: Option<String>,
     pub is_dev_direct: bool,
+    #[serde(skip)]
+    pub binding_revision: i64,
     pub quarantine_reason: Option<String>,
     pub last_canary_at: Option<DateTime<Utc>>,
     pub last_canary_ok: Option<bool>,
@@ -841,9 +843,26 @@ pub struct UpdateChannelAccountRequest {
     pub display_name: Option<String>,
     pub persona_id: Option<String>,
     pub execution_backend: Option<ExecutionBackend>,
-    pub external_profile_id: Option<String>,
-    pub proxy_endpoint_id: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_nullable_patch",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub external_profile_id: Option<Option<String>>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_nullable_patch",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub proxy_endpoint_id: Option<Option<String>>,
     pub is_dev_direct: Option<bool>,
+}
+
+fn deserialize_nullable_patch<'de, D>(deserializer: D) -> Result<Option<Option<String>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Option::<String>::deserialize(deserializer).map(Some)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

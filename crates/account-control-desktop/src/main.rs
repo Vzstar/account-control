@@ -4,12 +4,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
+use account_control_desktop::activation::DesktopLaunch;
 use account_control_desktop::runtime::{
     init_desktop_tracing, DesktopBootstrapPayload, DesktopRuntime, DesktopRuntimeConfig,
 };
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{AppHandle, Manager, WindowEvent};
+use tauri::{AppHandle, Manager, WebviewWindowBuilder, WindowEvent};
 use tracing::{error, info};
 
 const MAIN_WINDOW_LABEL: &str = "main";
@@ -60,12 +61,21 @@ fn main() {
             let resource_dir = app.path().resource_dir().ok();
             let config =
                 DesktopRuntimeConfig::from_desktop_paths(app_data_dir.as_deref(), resource_dir);
+            let DesktopLaunch::Primary(data_dir_lock, activation) =
+                DesktopLaunch::claim(&config.data_dir)?
+            else {
+                app.handle().exit(0);
+                return Ok(());
+            };
             if let Some(log_path) = init_desktop_tracing(&config.data_dir) {
                 info!(log_file = %log_path.display(), "desktop file logging initialized");
             }
 
-            let runtime = tauri::async_runtime::block_on(DesktopRuntime::start(config))
-                .map_err(|err| Box::new(err) as Box<dyn std::error::Error>)?;
+            let runtime = tauri::async_runtime::block_on(DesktopRuntime::start_locked(
+                data_dir_lock,
+                config.resource_dir,
+                config.scheduler_tick_interval,
+            ))?;
             let runtime = Arc::new(runtime);
             let exiting = Arc::new(AtomicBool::new(false));
 
@@ -118,6 +128,36 @@ fn main() {
                 })
                 .build(app)?;
 
+            let window_config = app
+                .config()
+                .app
+                .windows
+                .iter()
+                .find(|window| window.label == MAIN_WINDOW_LABEL)
+                .expect("main window configuration");
+            let window = WebviewWindowBuilder::from_config(app, window_config)?
+                .visible(false)
+                .build()?;
+
+            let activation_app = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                if let Err(err) = activation
+                    .serve(move || {
+                        if exiting.load(Ordering::Acquire) {
+                            return false;
+                        }
+                        let app = activation_app.clone();
+                        activation_app
+                            .run_on_main_thread(move || reveal_main_window(&app))
+                            .is_ok()
+                    })
+                    .await
+                {
+                    error!(%err, "desktop activation listener stopped");
+                }
+            });
+
+            window.show()?;
             Ok(())
         })
         .on_window_event(|window, event| {

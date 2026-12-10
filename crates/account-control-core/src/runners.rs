@@ -1,12 +1,16 @@
+use std::collections::HashMap;
 use std::process::Stdio;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
+use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard, Semaphore, SemaphorePermit};
 
 use crate::domain::{
     BrowserRunnerRequest, BrowserRunnerResponse, CardRenderRequest, CardRenderResponse,
+    ExecutionBackend,
 };
 use crate::error::CoreError;
 use crate::shutdown::ShutdownCoordinator;
@@ -21,6 +25,95 @@ pub trait BrowserRunner: Send + Sync {
 #[async_trait]
 pub trait CardRenderer: Send + Sync {
     async fn render(&self, req: CardRenderRequest) -> Result<CardRenderResponse, CoreError>;
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct ExternalProfile {
+    backend: ExecutionBackend,
+    id: String,
+}
+
+impl ExternalProfile {
+    fn from_binding(backend: ExecutionBackend, profile_id: Option<&str>) -> Option<Self> {
+        let id = profile_id?.trim();
+        (backend.is_external_antidetect() && !id.is_empty()).then(|| Self {
+            backend,
+            id: id.to_owned(),
+        })
+    }
+}
+
+pub(crate) struct CoordinatedBrowserRunner {
+    runner: Arc<dyn BrowserRunner>,
+    browser_slots: Semaphore,
+    profile_locks: Mutex<HashMap<ExternalProfile, Arc<AsyncMutex<()>>>>,
+}
+
+impl CoordinatedBrowserRunner {
+    pub(crate) fn new(runner: Arc<dyn BrowserRunner>, max_concurrent: usize) -> Self {
+        Self {
+            runner,
+            browser_slots: Semaphore::new(max_concurrent.max(1)),
+            profile_locks: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn profile_lock(&self, profile: &ExternalProfile) -> Arc<AsyncMutex<()>> {
+        let mut profiles = self
+            .profile_locks
+            .lock()
+            .expect("profile lock map poisoned");
+        profiles.retain(|_, lock| Arc::strong_count(lock) > 1);
+        profiles.entry(profile.clone()).or_default().clone()
+    }
+
+    pub(crate) async fn prepare(
+        &self,
+        backend: ExecutionBackend,
+        external_profile_id: Option<&str>,
+    ) -> Result<PreparedBrowserRun<'_>, CoreError> {
+        let profile = ExternalProfile::from_binding(backend, external_profile_id);
+        let profile_slot = match &profile {
+            Some(profile) => Some(self.profile_lock(profile).lock_owned().await),
+            None => None,
+        };
+        let slot = self
+            .browser_slots
+            .acquire()
+            .await
+            .map_err(|err| CoreError::Runner(format!("browser semaphore closed: {err}")))?;
+        Ok(PreparedBrowserRun {
+            runner: self.runner.as_ref(),
+            profile,
+            _browser_slot: slot,
+            _profile_slot: profile_slot,
+        })
+    }
+}
+
+pub(crate) struct PreparedBrowserRun<'a> {
+    runner: &'a dyn BrowserRunner,
+    profile: Option<ExternalProfile>,
+    _browser_slot: SemaphorePermit<'a>,
+    _profile_slot: Option<OwnedMutexGuard<()>>,
+}
+
+impl PreparedBrowserRun<'_> {
+    pub(crate) async fn execute(
+        self,
+        req: BrowserRunnerRequest,
+    ) -> Result<BrowserRunnerResponse, CoreError> {
+        let profile = ExternalProfile::from_binding(
+            req.execution_backend,
+            req.external_profile_id.as_deref(),
+        );
+        if self.profile != profile {
+            return Err(CoreError::Conflict(
+                "排队期间外部浏览器环境已变更".to_string(),
+            ));
+        }
+        self.runner.execute(req).await
+    }
 }
 
 #[derive(Debug, Clone)]

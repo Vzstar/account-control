@@ -42,7 +42,7 @@ jobs:
       - name: Architecture & Cross-Language Contract Lint
         run: python3 scripts/arch_lint.py
 
-      - name: Formal Delivery Protocol Verification (5/5 Invariants)
+      - name: Formal Delivery Protocol Verification
         run: python3 .agents/skills/verify-delivery-protocol/scripts/model_check.py
 
       - name: Web Build, Typecheck & Tests

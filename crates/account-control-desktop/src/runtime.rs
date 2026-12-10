@@ -8,9 +8,11 @@ use account_control_core::ai_router::{AiEnvOverrides, AiRouter};
 use account_control_core::api::build_router_with_auth;
 use account_control_core::auth::AuthConfig;
 use account_control_core::clock::SystemClock;
+use account_control_core::data_dir::DataDirLock;
 use account_control_core::error::CoreError;
 use account_control_core::keyring::{
-    bootstrap_store_with_keyring, BootstrapVaultResult, KeyringStore, WindowsCredentialKeyring,
+    bootstrap_store_with_legacy_key, BootstrapVaultResult, EnvKeyringStore, KeyringStore,
+    WindowsCredentialKeyring,
 };
 use account_control_core::orchestrator::{Orchestrator, OrchestratorConfig};
 use account_control_core::runners::{CommandSpec, SubprocessBrowserRunner, SubprocessCardRenderer};
@@ -289,18 +291,58 @@ pub struct DesktopRuntime {
 
 impl DesktopRuntime {
     pub async fn start(config: DesktopRuntimeConfig) -> Result<Self, CoreError> {
-        let keyring: Arc<dyn KeyringStore> = Arc::new(WindowsCredentialKeyring::new());
-        Self::start_with_keyring(config, keyring).await
+        let data_dir_lock = DataDirLock::acquire(&config.data_dir)?;
+        Self::start_locked(
+            data_dir_lock,
+            config.resource_dir,
+            config.scheduler_tick_interval,
+        )
+        .await
+    }
+
+    pub async fn start_locked(
+        data_dir_lock: DataDirLock,
+        resource_dir: Option<PathBuf>,
+        scheduler_tick_interval: Duration,
+    ) -> Result<Self, CoreError> {
+        let keyring = Arc::new(WindowsCredentialKeyring::new());
+        let legacy_key = EnvKeyringStore::new().get_master_key()?;
+        Self::start_inner(
+            data_dir_lock,
+            resource_dir,
+            scheduler_tick_interval,
+            keyring,
+            legacy_key,
+        )
+        .await
     }
 
     pub async fn start_with_keyring(
         config: DesktopRuntimeConfig,
         keyring: Arc<dyn KeyringStore>,
     ) -> Result<Self, CoreError> {
-        std::fs::create_dir_all(&config.data_dir)?;
-        let db_path = config.data_dir.join("account_control.db");
+        let data_dir_lock = DataDirLock::acquire(&config.data_dir)?;
+        Self::start_inner(
+            data_dir_lock,
+            config.resource_dir,
+            config.scheduler_tick_interval,
+            keyring,
+            None,
+        )
+        .await
+    }
 
-        let sidecar_runtime = resolve_sidecar_commands(config.resource_dir.as_deref());
+    async fn start_inner(
+        data_dir_lock: DataDirLock,
+        resource_dir: Option<PathBuf>,
+        scheduler_tick_interval: Duration,
+        keyring: Arc<dyn KeyringStore>,
+        legacy_key: Option<String>,
+    ) -> Result<Self, CoreError> {
+        let data_dir = data_dir_lock.path().to_path_buf();
+        let db_path = data_dir.join("account_control.db");
+
+        let sidecar_runtime = resolve_sidecar_commands(resource_dir.as_deref());
         if sidecar_runtime.using_bundled_runtime {
             if let Some(ref font_dir) = sidecar_runtime.font_dir {
                 if !has_env_non_empty("CARD_RENDERER_FONT_DIR") {
@@ -309,7 +351,9 @@ impl DesktopRuntime {
             }
         }
 
-        let (store, vault_result) = bootstrap_store_with_keyring(&db_path, keyring.as_ref())?;
+        let (store, vault_result) =
+            bootstrap_store_with_legacy_key(&db_path, keyring.as_ref(), legacy_key.as_deref())?;
+        let store = store.with_data_dir_lock(data_dir_lock);
         let ai_router = AiRouter::with_store(AiEnvOverrides::from_env(), store.clone())?;
         let shutdown = ShutdownCoordinator::new();
 
@@ -333,7 +377,7 @@ impl DesktopRuntime {
                 .with_shutdown(shutdown.clone())
         };
 
-        let orch_config = OrchestratorConfig::from_env(&config.data_dir);
+        let orch_config = OrchestratorConfig::from_env(&data_dir);
         let orchestrator = Orchestrator::new(
             store,
             ai_router,
@@ -396,7 +440,7 @@ impl DesktopRuntime {
         let bg_orch = orchestrator.clone();
         let bg_shutdown = shutdown.clone();
         let bg_stop = Arc::clone(&scheduler_stop);
-        let tick_interval = config.scheduler_tick_interval.max(Duration::from_secs(1));
+        let tick_interval = scheduler_tick_interval.max(Duration::from_secs(1));
 
         let scheduler_task = tokio::spawn(async move {
             let mut interval = tokio::time::interval(tick_interval);
@@ -433,7 +477,7 @@ impl DesktopRuntime {
             media_token,
             orchestrator,
             shutdown,
-            data_dir: config.data_dir,
+            data_dir,
             sidecar_runtime,
             scheduler_stop,
             server_shutdown_tx: Mutex::new(Some(server_shutdown_tx)),
@@ -463,23 +507,32 @@ impl DesktopRuntime {
         let report = self
             .shutdown
             .begin_shutdown(&self.orchestrator.store, grace_timeout, Utc::now())
-            .await?;
+            .await;
 
-        self.scheduler_stop.notify_waiters();
+        self.scheduler_stop.notify_one();
 
         if let Some(tx) = self.server_shutdown_tx.lock().await.take() {
             let _ = tx.send(());
         }
 
-        if let Some(handle) = self.scheduler_task.lock().await.take() {
-            let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
+        for task in [&self.scheduler_task, &self.server_task] {
+            if let Some(mut handle) = task.lock().await.take() {
+                if tokio::time::timeout(Duration::from_secs(2), &mut handle)
+                    .await
+                    .is_err()
+                {
+                    handle.abort();
+                }
+            }
         }
 
-        if let Some(handle) = self.server_task.lock().await.take() {
-            let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
-        }
+        report
+    }
+}
 
-        Ok(report)
+impl Drop for DesktopRuntime {
+    fn drop(&mut self) {
+        self.scheduler_stop.notify_one();
     }
 }
 
@@ -488,7 +541,12 @@ mod tests {
     use std::sync::Arc;
     use std::time::Duration;
 
+    use account_control_core::data_dir::DataDirLock;
+    use account_control_core::error::CoreError;
     use account_control_core::keyring::{InMemoryKeyringStore, KeyringStore};
+    use account_control_core::store::{Store, StoredAppSettings, StoredAppSettingsSecrets};
+    use account_control_core::vault::SecretVault;
+    use chrono::Utc;
     use reqwest::StatusCode;
     use serde_json::{json, Value};
     use tempfile::TempDir;
@@ -506,6 +564,86 @@ mod tests {
             resource_dir: None,
             scheduler_tick_interval: Duration::from_secs(60),
         }
+    }
+
+    #[tokio::test]
+    async fn concurrent_start_has_one_owner_until_runtime_and_store_are_dropped() {
+        let tmp = TempDir::new().expect("create temp dir");
+        let config = test_config(&tmp);
+        let keyring = Arc::new(InMemoryKeyringStore::new());
+        let (first, second) = tokio::join!(
+            DesktopRuntime::start_with_keyring(config.clone(), keyring.clone()),
+            DesktopRuntime::start_with_keyring(config.clone(), keyring.clone()),
+        );
+
+        let runtime = match (first, second) {
+            (Ok(runtime), Err(CoreError::Conflict(_)))
+            | (Err(CoreError::Conflict(_)), Ok(runtime)) => runtime,
+            _ => panic!("exactly one runtime must start for the same data directory"),
+        };
+        let retained_store = runtime.orchestrator.store.clone();
+        assert!(DataDirLock::try_acquire(&config.data_dir)
+            .unwrap()
+            .is_none());
+
+        runtime
+            .graceful_shutdown(Duration::from_secs(1))
+            .await
+            .unwrap();
+        drop(runtime);
+        assert!(DataDirLock::try_acquire(&config.data_dir)
+            .unwrap()
+            .is_none());
+        drop(retained_store);
+
+        let restarted = DesktopRuntime::start_with_keyring(config, keyring)
+            .await
+            .unwrap();
+        assert!(!restarted.bootstrap_payload().recovery_required);
+        restarted
+            .graceful_shutdown(Duration::from_secs(1))
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn legacy_settings_are_readable_after_desktop_bootstrap() {
+        let tmp = TempDir::new().expect("create temp dir");
+        let config = test_config(&tmp);
+        let legacy_vault = SecretVault::generate_random();
+        let legacy_key = legacy_vault.to_base64();
+        let store = Store::open(&config.data_dir.join("account_control.db"), legacy_vault).unwrap();
+        store
+            .save_app_settings(
+                &StoredAppSettings::default(),
+                &StoredAppSettingsSecrets {
+                    simple_api_key: Some("test-key".to_string()),
+                    ..Default::default()
+                },
+                Utc::now(),
+            )
+            .unwrap();
+        drop(store);
+
+        let keyring = Arc::new(InMemoryKeyringStore::new());
+        let runtime = DesktopRuntime::start_inner(
+            DataDirLock::acquire(&config.data_dir).unwrap(),
+            config.resource_dir,
+            config.scheduler_tick_interval,
+            keyring.clone(),
+            Some(legacy_key.clone()),
+        )
+        .await
+        .unwrap();
+
+        assert!(!runtime.bootstrap_payload().recovery_required);
+        let (_, secrets) = runtime.orchestrator.store.load_app_settings().unwrap();
+        assert_eq!(secrets.simple_api_key.as_deref(), Some("test-key"));
+        assert_eq!(keyring.get_master_key().unwrap(), Some(legacy_key));
+        runtime
+            .graceful_shutdown(Duration::from_secs(1))
+            .await
+            .unwrap();
     }
 
     #[tokio::test]
@@ -595,6 +733,7 @@ mod tests {
             .graceful_shutdown(Duration::from_secs(5))
             .await
             .expect("first boot shutdown");
+        drop(first_boot);
 
         // Second boot simulates missing keyring entry against existing DB sentinel.
         let empty_keyring = Arc::new(InMemoryKeyringStore::new());

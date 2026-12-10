@@ -353,12 +353,6 @@ export const api = {
     });
   },
 
-  getAccountPreflight(id: string): Promise<EnvironmentPreflightReport | null> {
-    return requestJson<EnvironmentPreflightReport | null>(
-      `/accounts/${encodeURIComponent(id)}/preflight`
-    );
-  },
-
   runAccountPreflight(id: string): Promise<EnvironmentPreflightReport> {
     return requestJson<EnvironmentPreflightReport>(
       `/accounts/${encodeURIComponent(id)}/preflight`,

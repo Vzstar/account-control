@@ -22,7 +22,7 @@ export interface MockServerConfig {
   submitDelayMs?: number;
   interactiveAutoLoginMs?: number | null;
   egressProbeStatus?: number;
-  egressProbePayload?: Record<string, unknown>;
+  egressProbePayload?: Record<string, unknown> | string;
 }
 
 export interface SavedDraftRecord {
@@ -205,11 +205,14 @@ export class MockXhsCreatorServer {
 
   private handleGet(req: IncomingMessage, res: ServerResponse, path: string): void {
     if (path === '/egress-probe') {
-      this.sendJson(
-        res,
-        this.config.egressProbeStatus ?? 200,
-        this.config.egressProbePayload ?? {}
-      );
+      const status = this.config.egressProbeStatus ?? 200;
+      const payload = this.config.egressProbePayload ?? {};
+      if (typeof payload === 'string') {
+        res.writeHead(status, { 'Content-Type': 'text/plain; charset=utf-8' });
+        res.end(payload);
+      } else {
+        this.sendJson(res, status, payload);
+      }
       return;
     }
 

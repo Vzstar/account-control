@@ -1,6 +1,6 @@
 use std::net::IpAddr;
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Duration, Utc};
 use reqwest::Client;
 use serde::Deserialize;
 
@@ -8,6 +8,7 @@ use crate::domain::{
     ChannelAccount, EnvironmentPreflightCheck, EnvironmentPreflightProbeOutput,
     EnvironmentPreflightReport, EnvironmentPreflightStatus, ExecutionBackend, PreflightSeverity,
 };
+use crate::error::CoreError;
 
 pub const PROXY_LATENCY_WARN_THRESHOLD_MS: u64 = 1500;
 
@@ -28,6 +29,36 @@ pub struct EnvironmentPreflightInput<'a> {
     pub checked_at: DateTime<Utc>,
 }
 
+pub(crate) fn preflight_needs_refresh(
+    account: &ChannelAccount,
+    now: DateTime<Utc>,
+    validity: Option<Duration>,
+) -> Result<bool, CoreError> {
+    if account.last_preflight_status == Some(EnvironmentPreflightStatus::Fail) {
+        return Err(CoreError::Validation(format!(
+            "账号「{}」最近一次环境预检未通过（fail），请先修复阻断项并重新执行环境预检",
+            account.display_name
+        )));
+    }
+    Ok(validity.is_some_and(|validity| {
+        account.last_preflight_at.is_none_or(|ts| now - ts >= validity)
+    }))
+}
+
+pub(crate) fn require_ready_preflight(
+    account: &ChannelAccount,
+    now: DateTime<Utc>,
+    validity: Option<Duration>,
+) -> Result<(), CoreError> {
+    if preflight_needs_refresh(account, now, validity)? {
+        return Err(CoreError::Conflict(format!(
+            "账号「{}」的环境预检结果已失效，请重新执行环境预检",
+            account.display_name
+        )));
+    }
+    Ok(())
+}
+
 pub fn evaluate_environment_preflight(
     input: EnvironmentPreflightInput<'_>,
 ) -> EnvironmentPreflightReport {
@@ -39,11 +70,11 @@ pub fn evaluate_environment_preflight(
     } = input;
 
     let mut checks = Vec::with_capacity(9);
+    let is_dev_direct =
+        account.execution_backend == ExecutionBackend::BuiltinBrowser && account.is_dev_direct;
 
     // 1. Hard Blocker: Proxy Connectivity
-    let proxy_check = if account.execution_backend == ExecutionBackend::BuiltinBrowser
-        && account.is_dev_direct
-    {
+    let proxy_check = if is_dev_direct {
         EnvironmentPreflightCheck {
             id: "proxy_connectivity".to_string(),
             label: "代理连通性".to_string(),
@@ -80,8 +111,13 @@ pub fn evaluate_environment_preflight(
     checks.push(proxy_check);
 
     // 2. Hard Blocker: Egress IP Uniqueness
-    let normalized_egress = normalize_non_empty(probe.observed_egress_ip.as_deref());
-    let egress_check = if account.is_dev_direct {
+    let normalized_egress = probe
+        .observed_egress_ip
+        .as_deref()
+        .map(str::trim)
+        .filter(|ip| ip.parse::<IpAddr>().is_ok())
+        .map(str::to_owned);
+    let egress_check = if is_dev_direct {
         EnvironmentPreflightCheck {
             id: "egress_ip_uniqueness".to_string(),
             label: "出口 IP 独占性".to_string(),
@@ -123,9 +159,9 @@ pub fn evaluate_environment_preflight(
         EnvironmentPreflightCheck {
             id: "egress_ip_uniqueness".to_string(),
             label: "出口 IP 独占性".to_string(),
-            severity: PreflightSeverity::Pass,
-            passed: true,
-            message: "未观测到出口 IP（由代理连通性检查负责兜底）".to_string(),
+            severity: PreflightSeverity::Fail,
+            passed: false,
+            message: "未观测到有效的出口 IPv4 或 IPv6 地址，已阻断执行".to_string(),
             detail: None,
         }
     };

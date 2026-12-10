@@ -7,7 +7,7 @@ use chrono::{DateTime, Utc};
 
 use crate::domain::PreservedBusinessCounts;
 use crate::error::CoreError;
-use crate::store::Store;
+use crate::store::{LegacyVaultContents, Store, VaultBootstrap};
 use crate::vault::{SecretVault, MASTER_KEY_ENV};
 
 pub const WINDOWS_CREDENTIAL_TARGET: &str = "AccountControl/MasterKey";
@@ -252,57 +252,100 @@ pub fn bootstrap_store_with_keyring(
     db_path: &Path,
     keyring: &dyn KeyringStore,
 ) -> Result<(Store, BootstrapVaultResult), CoreError> {
+    bootstrap_store_with_legacy_key(db_path, keyring, None)
+}
+
+pub fn bootstrap_store_with_legacy_key(
+    db_path: &Path,
+    keyring: &dyn KeyringStore,
+    legacy_key: Option<&str>,
+) -> Result<(Store, BootstrapVaultResult), CoreError> {
     let store = Store::open_with_optional_vault(db_path, None)?;
-    let sentinel_b64 = store.get_metadata(VAULT_SENTINEL_METADATA_KEY)?;
-
-    match sentinel_b64 {
-        None => {
-            let vault = match keyring.get_master_key()? {
-                Some(raw) if !raw.trim().is_empty() => SecretVault::from_key_str(&raw)?,
-                _ => {
-                    let generated = SecretVault::generate_random();
-                    keyring.set_master_key(&generated.to_base64())?;
-                    generated
-                }
-            };
-            let sentinel = vault.encrypt_sentinel()?;
-            store.set_metadata(VAULT_SENTINEL_METADATA_KEY, &STANDARD.encode(sentinel))?;
-            store.set_active_vault(vault.clone());
-            store.set_recovery_required(None);
-            Ok((store, BootstrapVaultResult::Ready(vault)))
+    let result = store.with_vault_bootstrap(|db| bootstrap_vault(db, keyring, legacy_key))?;
+    match &result {
+        BootstrapVaultResult::Ready(vault) => store.set_active_vault(vault.clone()),
+        BootstrapVaultResult::RecoveryRequired { reason } => {
+            store.set_recovery_required(Some(reason.clone()));
         }
+    }
+    Ok((store, result))
+}
+
+fn bootstrap_vault(
+    db: &VaultBootstrap<'_>,
+    keyring: &dyn KeyringStore,
+    legacy_key: Option<&str>,
+) -> Result<BootstrapVaultResult, CoreError> {
+    let sentinel = match db.sentinel()? {
         Some(encoded) => {
-            let sentinel_bytes = match STANDARD.decode(encoded.trim()) {
-                Ok(b) => b,
-                Err(_) => {
-                    let reason = "本地数据库的密钥校验哨兵已损坏，需要重置加密凭据".to_string();
-                    store.set_recovery_required(Some(reason.clone()));
-                    return Ok((store, BootstrapVaultResult::RecoveryRequired { reason }));
-                }
+            let Ok(decoded) = STANDARD.decode(encoded.trim()) else {
+                return Ok(recovery_required(
+                    "本地数据库的密钥校验哨兵已损坏，需要重置加密凭据",
+                ));
             };
+            Some(decoded)
+        }
+        None => None,
+    };
+    let primary_key = keyring
+        .get_master_key()?
+        .filter(|key| !key.trim().is_empty());
+    let primary_vault = primary_key
+        .as_deref()
+        .and_then(|key| SecretVault::from_key_str(key).ok());
+    let legacy_vault = legacy_key.and_then(|key| SecretVault::from_key_str(key).ok());
 
-            let maybe_key = keyring.get_master_key()?;
-            let Some(raw_key) = maybe_key.filter(|k| !k.trim().is_empty()) else {
-                let reason = "系统凭证库中未找到主密钥（可能因更换设备或重装系统），请重置加密凭据以恢复使用".to_string();
-                store.set_recovery_required(Some(reason.clone()));
-                return Ok((store, BootstrapVaultResult::RecoveryRequired { reason }));
+    let vault = if let Some(sentinel) = sentinel.as_deref() {
+        let Some(vault) = [primary_vault, legacy_vault]
+            .into_iter()
+            .flatten()
+            .find(|vault| vault.verify_sentinel(sentinel).is_ok())
+        else {
+            let reason = if primary_key.is_none() && legacy_key.is_none() {
+                "系统凭证库中未找到主密钥。若持有原密钥，请设置 ACCOUNT_CONTROL_MASTER_KEY 后重启，否则请重置加密凭据"
+            } else {
+                "当前主密钥与本地数据库不匹配。若持有原密钥，请设置 ACCOUNT_CONTROL_MASTER_KEY 后重启，否则请重置加密凭据"
             };
-
-            match SecretVault::from_key_str(&raw_key)
-                .and_then(|vault| vault.verify_sentinel(&sentinel_bytes).map(|()| vault))
-            {
-                Ok(vault) => {
-                    store.set_active_vault(vault.clone());
-                    store.set_recovery_required(None);
-                    Ok((store, BootstrapVaultResult::Ready(vault)))
+            return Ok(recovery_required(reason));
+        };
+        vault
+    } else {
+        match db.check_legacy_contents(primary_vault.as_ref())? {
+            LegacyVaultContents::Empty => match primary_vault {
+                Some(vault) => vault,
+                None if primary_key.is_none() => SecretVault::generate_random(),
+                None => {
+                    return Ok(recovery_required(
+                        "系统凭证库中的主密钥格式无效，请重置加密凭据",
+                    ));
                 }
-                Err(_) => {
-                    let reason = "系统凭证库中的主密钥与当前本地数据库不匹配，无法解密已保存的敏感凭据，请重置加密凭据".to_string();
-                    store.set_recovery_required(Some(reason.clone()));
-                    Ok((store, BootstrapVaultResult::RecoveryRequired { reason }))
-                }
+            },
+            LegacyVaultContents::Authenticated(vault) => vault.clone(),
+            LegacyVaultContents::Locked => {
+                let LegacyVaultContents::Authenticated(vault) =
+                    db.check_legacy_contents(legacy_vault.as_ref())?
+                else {
+                    return Ok(recovery_required(
+                        "无法解密本地数据库中已有的凭据。若持有旧密钥，请设置 ACCOUNT_CONTROL_MASTER_KEY 后重启，否则请重置加密凭据",
+                    ));
+                };
+                vault.clone()
             }
         }
+    };
+
+    if primary_key.is_none() {
+        keyring.set_master_key(&vault.to_base64())?;
+    }
+    if sentinel.is_none() {
+        db.write_sentinel(&STANDARD.encode(vault.encrypt_sentinel()?))?;
+    }
+    Ok(BootstrapVaultResult::Ready(vault))
+}
+
+fn recovery_required(reason: &str) -> BootstrapVaultResult {
+    BootstrapVaultResult::RecoveryRequired {
+        reason: reason.to_string(),
     }
 }
 

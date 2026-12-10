@@ -16,7 +16,6 @@ import {
 import {
   TEMPLATE_IDS,
   type ChannelAccount,
-  type EnvironmentPreflightReport,
   type ExecutionBackend,
   type Persona,
   type ProxyEndpoint,
@@ -80,7 +79,7 @@ export function AccountsView({
   const [acctProxyId, setAcctProxyId] = useState('');
   const [acctDevDirect, setAcctDevDirect] = useState(false);
 
-  const [editingAccountId, setEditingAccountId] = useState<string | null>(null);
+  const [editingAccount, setEditingAccount] = useState<ChannelAccount | null>(null);
   const [editDisplayName, setEditDisplayName] = useState('');
   const [editPersonaId, setEditPersonaId] = useState('');
   const [editBackend, setEditBackend] = useState<ExecutionBackend>('builtin_browser');
@@ -89,10 +88,6 @@ export function AccountsView({
   const [editDevDirect, setEditDevDirect] = useState(false);
 
   const [expandedPreflightId, setExpandedPreflightId] = useState<string | null>(null);
-  const [preflightReports, setPreflightReports] = useState<
-    Record<string, EnvironmentPreflightReport | null>
-  >({});
-  const [loadingPreflightId, setLoadingPreflightId] = useState<string | null>(null);
 
   const [editingPersonaId, setEditingPersonaId] = useState<string | null>(null);
   const [personaName, setPersonaName] = useState('');
@@ -218,7 +213,7 @@ export function AccountsView({
   }
 
   function startEditAccount(acc: ChannelAccount) {
-    setEditingAccountId(acc.id);
+    setEditingAccount(acc);
     setEditDisplayName(acc.display_name);
     setEditPersonaId(acc.persona_id);
     setEditBackend(acc.execution_backend ?? 'builtin_browser');
@@ -228,84 +223,60 @@ export function AccountsView({
   }
 
   function cancelEditAccount() {
-    setEditingAccountId(null);
+    setEditingAccount(null);
   }
 
   async function handleSaveAccountEdit(acc: ChannelAccount) {
-    if (!editDisplayName.trim()) {
+    if (editingAccount?.id !== acc.id) return;
+    const displayName = editDisplayName.trim();
+    const external = isExternalBackend(editBackend);
+    const profileId = external ? editExternalProfileId.trim() : null;
+    const devDirect = !external && editDevDirect;
+    const proxyId = external || devDirect ? null : editProxyId;
+    if (!displayName) {
       onNotify('amber', '账号名称不能为空。');
       return;
     }
-    if (isExternalBackend(editBackend)) {
-      if (!editExternalProfileId.trim()) {
-        onNotify(
-          'amber',
-          `切换到 ${EXECUTION_BACKEND_META[editBackend].shortLabel} 时必须填写外部环境 ID。`
-        );
-        return;
-      }
-    } else if (!editDevDirect && !editProxyId) {
+    if (external && !profileId) {
+      onNotify(
+        'amber',
+        `使用 ${EXECUTION_BACKEND_META[editBackend].shortLabel} 时必须填写外部环境 ID。`
+      );
+      return;
+    }
+    if (!external && !devDirect && !proxyId) {
       onNotify('amber', '内置浏览器模式必须绑定独享代理节点或开启本地直连（dev_direct）。');
       return;
     }
 
+    const bindingChanged =
+      editBackend !== (editingAccount.execution_backend ?? 'builtin_browser') ||
+      profileId !== (editingAccount.external_profile_id ?? null) ||
+      proxyId !== (editingAccount.proxy_endpoint_id ?? null) ||
+      devDirect !== editingAccount.is_dev_direct;
+    const personaId = editPersonaId || editingAccount.persona_id;
     await runAction(`edit-account-${acc.id}`, async () => {
-      await api.updateAccount(acc.id, {
-        display_name: editDisplayName.trim(),
-        persona_id: editPersonaId || acc.persona_id,
-        execution_backend: editBackend,
-        ...(isExternalBackend(editBackend)
+      const updated = await api.updateAccount(acc.id, {
+        ...(displayName !== editingAccount.display_name ? { display_name: displayName } : {}),
+        ...(personaId !== editingAccount.persona_id ? { persona_id: personaId } : {}),
+        ...(bindingChanged
           ? {
-              external_profile_id: editExternalProfileId.trim(),
-              proxy_endpoint_id: null,
-              is_dev_direct: false,
+              execution_backend: editBackend,
+              external_profile_id: profileId,
+              proxy_endpoint_id: proxyId,
+              is_dev_direct: devDirect,
             }
-          : {
-              external_profile_id: null,
-              proxy_endpoint_id: editDevDirect ? null : editProxyId,
-              is_dev_direct: editDevDirect,
-            }),
+          : {}),
       });
-      setEditingAccountId(null);
+      setEditingAccount(null);
       await onRefresh();
-      onNotify(
-        'emerald',
-        `已更新账号「${editDisplayName.trim()}」的配置，若变更了后端或网络出口请重新执行环境预检。`
-      );
+      onNotify('emerald', `已更新账号「${updated.display_name}」的配置。`);
     });
-  }
-
-  async function togglePreflightPanel(acc: ChannelAccount) {
-    if (expandedPreflightId === acc.id) {
-      setExpandedPreflightId(null);
-      return;
-    }
-    setExpandedPreflightId(acc.id);
-    if (acc.last_preflight_report) {
-      setPreflightReports((prev) => ({
-        ...prev,
-        [acc.id]: acc.last_preflight_report ?? null,
-      }));
-      return;
-    }
-    if (acc.id in preflightReports) {
-      return;
-    }
-    setLoadingPreflightId(acc.id);
-    try {
-      const report = await api.getAccountPreflight(acc.id);
-      setPreflightReports((prev) => ({ ...prev, [acc.id]: report }));
-    } catch (err) {
-      onNotify('rose', formatError(err));
-    } finally {
-      setLoadingPreflightId(null);
-    }
   }
 
   async function handleRunPreflight(acc: ChannelAccount) {
     await runAction(`preflight-${acc.id}`, async () => {
       const report = await api.runAccountPreflight(acc.id);
-      setPreflightReports((prev) => ({ ...prev, [acc.id]: report }));
       setExpandedPreflightId(acc.id);
       await onRefresh();
       const meta = PREFLIGHT_STATUS_META[report.status];
@@ -659,10 +630,9 @@ export function AccountsView({
                         ? proxyById.get(acc.proxy_endpoint_id)
                         : null;
                       const backend = acc.execution_backend ?? 'builtin_browser';
-                      const isEditing = editingAccountId === acc.id;
+                      const isEditing = editingAccount?.id === acc.id;
                       const isPreflightExpanded = expandedPreflightId === acc.id;
-                      const activeReport =
-                        preflightReports[acc.id] ?? acc.last_preflight_report ?? null;
+                      const activeReport = acc.last_preflight_report;
 
                       return (
                         <Fragment key={acc.id}>
@@ -718,7 +688,9 @@ export function AccountsView({
                                   <PreflightStatusBadge status={acc.last_preflight_status} />
                                   <button
                                     className="btn-link"
-                                    onClick={() => void togglePreflightPanel(acc)}
+                                    onClick={() =>
+                                      setExpandedPreflightId(isPreflightExpanded ? null : acc.id)
+                                    }
                                     type="button"
                                   >
                                     {isPreflightExpanded ? (
@@ -906,13 +878,19 @@ export function AccountsView({
                                         className="select"
                                         value={editBackend}
                                         onChange={(e) => {
-                                          const next = e.target.value as ExecutionBackend;
+                                          const next = EXECUTION_BACKENDS.find(
+                                            (option) => option === e.target.value
+                                          );
+                                          if (!next || next === editBackend) return;
                                           setEditBackend(next);
+                                          setEditExternalProfileId(
+                                            next === editingAccount?.execution_backend
+                                              ? editingAccount.external_profile_id ?? ''
+                                              : ''
+                                          );
                                           if (isExternalBackend(next)) {
                                             setEditProxyId('');
                                             setEditDevDirect(false);
-                                          } else {
-                                            setEditExternalProfileId('');
                                           }
                                         }}
                                       >
@@ -1006,7 +984,7 @@ export function AccountsView({
 
                                   <div className="row-between">
                                     <span style={{ fontSize: 12, color: 'var(--ink-muted)' }}>
-                                      修改执行后端、外部环境 ID 或代理节点后，原预检缓存会自动失效，需重新执行环境预检。
+                                      换绑后需重新预检和登录。正在投递或等待对账时，请先处理相关草稿。
                                     </span>
                                     <button
                                       className="btn btn-sm btn-accent"
@@ -1057,11 +1035,7 @@ export function AccountsView({
                                     </div>
                                   </div>
 
-                                  {loadingPreflightId === acc.id ? (
-                                    <div style={{ fontSize: 12, color: 'var(--ink-muted)' }}>
-                                      正在加载环境预检报告...
-                                    </div>
-                                  ) : !activeReport ? (
+                                  {!activeReport ? (
                                     <div className="empty-state" style={{ padding: 18 }}>
                                       该账号暂无环境预检报告，请点击上方「立即重跑预检」完成隔离与网络出口验证。
                                     </div>

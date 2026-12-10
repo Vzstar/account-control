@@ -202,35 +202,37 @@ function toPlaywrightProxy(
   return result;
 }
 
-function normalizeWsEndpoint(raw: string): string {
+function normalizeCdpEndpoint(raw: string): string {
   const trimmed = raw.trim();
-  if (/^wss?:\/\//i.test(trimmed)) {
-    return trimmed;
+  const url = new URL(trimmed.includes('://') ? trimmed : `http://${trimmed}`);
+  switch (url.protocol) {
+    case 'http:':
+    case 'https:':
+    case 'ws:':
+    case 'wss:':
+      return url.href;
+    default:
+      throw new Error('CDP 地址须使用 HTTP、HTTPS、WS 或 WSS 协议');
   }
-  if (/^https?:\/\//i.test(trimmed)) {
-    return trimmed.replace(/^http/i, 'ws');
-  }
-  return `ws://${trimmed}`;
 }
 
 export async function connectOverCdpSession(
-  wsEndpoint: string,
+  cdpEndpoint: string,
   options: {
     backend: ExecutionBackend;
     timeoutMs: number;
     onCleanup?: () => Promise<void>;
   }
 ): Promise<BrowserSession> {
-  const normalizedWs = normalizeWsEndpoint(wsEndpoint);
   let browser: Browser;
   try {
-    browser = await chromium.connectOverCDP(normalizedWs, {
+    browser = await chromium.connectOverCDP(normalizeCdpEndpoint(cdpEndpoint), {
       timeout: Math.min(options.timeoutMs, 15_000),
     });
   } catch (err: unknown) {
     const detail = err instanceof Error ? err.message : String(err);
     throw new BrowserUnavailableError(
-      `通过 CDP 连接外部指纹浏览器失败 (${normalizedWs})：${detail}`
+      `通过 CDP 连接外部指纹浏览器失败 (${cdpEndpoint.trim()})：${detail}`
     );
   }
 
@@ -443,19 +445,19 @@ async function openAdsPowerSession(
       : null;
   const ws =
     data?.ws && typeof data.ws === 'object' ? (data.ws as Record<string, unknown>) : null;
-  const wsEndpoint =
+  const cdpEndpoint =
     (typeof ws?.puppeteer === 'string' && ws.puppeteer.trim()) ||
     (typeof ws?.selenium === 'string' && ws.selenium.trim()) ||
     '';
 
-  if (!wsEndpoint) {
+  if (!cdpEndpoint) {
     throw new BrowserUnavailableError(
-      `AdsPower 启动环境 "${profileId}" 成功但未返回有效 CDP WebSocket 地址`
+      `AdsPower 启动环境 "${profileId}" 成功但未返回有效 CDP 地址`
     );
   }
 
   const shouldStopOnClose = options.operation !== 'open_interactive_session';
-  return connectOverCdpSession(wsEndpoint, {
+  return connectOverCdpSession(cdpEndpoint, {
     backend: 'adspower',
     timeoutMs: options.timeoutMs,
     onCleanup: shouldStopOnClose
@@ -507,19 +509,19 @@ async function openBitBrowserSession(
     payload.data && typeof payload.data === 'object'
       ? (payload.data as Record<string, unknown>)
       : null;
-  const wsEndpoint =
+  const cdpEndpoint =
     (typeof data?.ws === 'string' && data.ws.trim()) ||
     (typeof data?.http === 'string' && data.http.trim()) ||
     '';
 
-  if (!wsEndpoint) {
+  if (!cdpEndpoint) {
     throw new BrowserUnavailableError(
-      `BitBrowser 打开窗口 "${profileId}" 成功但未返回有效 CDP WebSocket 地址`
+      `BitBrowser 打开窗口 "${profileId}" 成功但未返回有效 CDP 地址`
     );
   }
 
   const shouldStopOnClose = options.operation !== 'open_interactive_session';
-  return connectOverCdpSession(wsEndpoint, {
+  return connectOverCdpSession(cdpEndpoint, {
     backend: 'bitbrowser',
     timeoutMs: options.timeoutMs,
     onCleanup: shouldStopOnClose

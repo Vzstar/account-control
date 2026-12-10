@@ -236,7 +236,7 @@ export class MockAntidetectServer {
       this.sendJson(res, 200, {
         success: true,
         data: {
-          ws: this.cdpWsEndpoint,
+          http: new URL(this.cdpWsEndpoint).host,
         },
       });
       return;

@@ -3,6 +3,7 @@ pub mod ai_router;
 pub mod api;
 pub mod auth;
 pub mod clock;
+pub mod data_dir;
 pub mod domain;
 pub mod error;
 pub mod gates;

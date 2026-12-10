@@ -29,5 +29,8 @@ Preconditions:
 
 ## Gotchas
 
+- A stored preflight failure queues the affected delivery until a fresh check passes and leaves browser slots available to other accounts. A transient preflight error defers the delivery for 30 seconds before its next submit attempt.
+- The database lease bounds preflight, waiting for a browser, and uploading. The safety margin is the smaller of five seconds and half the lease duration. A submit timeout sends the delivery to `ambiguous` for reconciliation.
 - Never attempt live remote draft submission against a personal or production Xiaohongshu account; live delivery verification requires a dedicated throwaway test account and stops strictly at the Xiaohongshu draft box.
 - `人工对账` only applies to deliveries in states eligible for reconciliation (such as `ambiguous` or `needs_manual_reconciliation`); a fresh run with no ambiguous deliveries will not show an active reconciliation row unless seeded via delivery execution.
+- If the attempt changes while a probe or manual decision is pending, the API returns HTTP 409. Reload the delivery before deciding what to do. The [Rust API regressions](../../../../crates/account-control-core/tests/e2e_api/reconcile_generation.rs) exercise this race with a paused local runner.

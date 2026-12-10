@@ -17,13 +17,13 @@ use std::time::Instant;
 
 use account_control_core::ai_router::{AiRoleEndpoint, AiRouter, AiRouterConfig};
 use account_control_core::clock::ManualClock;
+use account_control_core::data_dir::DataDirLock;
 use account_control_core::domain::{
-    build_idempotency_key, BrowserOperation, BrowserRunnerRequest, BrowserRunnerResponse,
-    CardKind, CardRenderRequest, CardRenderResponse, CardSpec, ChannelAccountStatus,
-    CreateBriefRequest, CreateChannelAccountRequest, CreatePersonaRequest, CreateProxyRequest,
-    DraftDeliveryStatus, EnvironmentPreflightProbeOutput, ExecutionBackend, PersonaStyleConfig,
-    Platform, PlatformRendition, ProxyScheme, ReconcileStatus, RenderedCardFile, TemplateId,
-    VariantStatus,
+    build_idempotency_key, BrowserOperation, BrowserRunnerRequest, BrowserRunnerResponse, CardKind,
+    CardRenderRequest, CardRenderResponse, CardSpec, ChannelAccountStatus, CreateBriefRequest,
+    CreateChannelAccountRequest, CreatePersonaRequest, CreateProxyRequest, DraftDeliveryStatus,
+    EnvironmentPreflightProbeOutput, ExecutionBackend, PersonaStyleConfig, Platform,
+    PlatformRendition, ProxyScheme, ReconcileStatus, RenderedCardFile, TemplateId, VariantStatus,
 };
 use account_control_core::error::CoreError;
 use account_control_core::orchestrator::{Orchestrator, OrchestratorConfig};
@@ -143,7 +143,7 @@ async fn spike2_os_process_kill_recovery_benchmark() {
 
     for trial in 0..total_trials {
         let tempdir = TempDir::new().unwrap();
-        let db_path = tempdir.path().join("spike2_wal.db");
+        let db_path = tempdir.path().join("account_control.db");
         let store = Store::open(&db_path, vault.clone()).unwrap();
 
         let base_now = Utc.with_ymd_and_hms(2026, 5, 10, 10, 0, 0).unwrap();
@@ -187,13 +187,13 @@ async fn spike2_os_process_kill_recovery_benchmark() {
             )
             .unwrap();
         store
-            .save_account_storage_state(&account.id, &json!({"cookies": []}), base_now)
+            .save_account_storage_state(&account, &json!({"cookies": []}), base_now)
             .unwrap();
         store
-            .transition_account_status(&account.id, ChannelAccountStatus::Active, None, base_now)
+            .transition_account_status(&account, ChannelAccountStatus::Active, None, base_now)
             .unwrap();
         store
-            .record_canary_result(&account.id, true, "fresh", base_now)
+            .record_canary_result(&account, true, "fresh", base_now)
             .unwrap();
 
         let brief = store
@@ -300,13 +300,27 @@ async fn spike2_os_process_kill_recovery_benchmark() {
             "unexpected child output: {line}"
         );
 
+        let duplicate = Command::new(env!("CARGO_BIN_EXE_account-control-server"))
+            .current_dir(tempdir.path())
+            .env(MASTER_KEY_ENV, key_hex)
+            .env("ACCOUNT_CONTROL_DATA_DIR", tempdir.path())
+            .env("ACCOUNT_CONTROL_BIND", "invalid")
+            .output();
+
         // Ungraceful abrupt kill (TerminateProcess on Windows / SIGKILL on Unix).
         child.kill().expect("kill child worker mid-submitting");
         let _ = child.wait();
+        let duplicate = duplicate.expect("run duplicate server");
+        assert_eq!(duplicate.status.code(), Some(1));
+        assert!(
+            String::from_utf8_lossy(&duplicate.stderr).contains("data directory is already in use")
+        );
 
         // Now measure cold reopen + startup_recover + DeliveryReconciliation.
         let t0 = Instant::now();
-        let recovered_store = Store::open(&db_path, vault.clone()).unwrap();
+        let recovered_store = Store::open(&db_path, vault.clone())
+            .unwrap()
+            .with_data_dir_lock(DataDirLock::acquire(tempdir.path()).expect("reclaim after crash"));
         assert_eq!(
             recovered_store.get_delivery(&delivery.id).unwrap().status,
             DraftDeliveryStatus::Submitting,
@@ -393,7 +407,10 @@ async fn spike2_os_process_kill_recovery_benchmark() {
             if uploads > 0 {
                 duplicate_drafts += uploads;
             }
-            assert_eq!(uploads, 0, "found remote draft must yield 0 duplicate uploads");
+            assert_eq!(
+                uploads, 0,
+                "found remote draft must yield 0 duplicate uploads"
+            );
         } else {
             assert_eq!(
                 recovered_store.get_delivery(&delivery.id).unwrap().status,

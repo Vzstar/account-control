@@ -5,19 +5,19 @@ use chrono::{DateTime, Duration, Utc};
 use rand::Rng;
 use reqwest::Client;
 use serde_json::{json, Value};
-use tokio::sync::Semaphore;
+use tokio::sync::Mutex;
 use uuid::Uuid;
 
 use crate::adapter_pack::{
     AdapterPackManifestClient, AdapterPackVerifier, HttpAdapterPackManifestClient,
 };
-use crate::ai_router::{AiRouter, VariantGenerationInput};
+use crate::ai_router::{update_stored_ai_settings, AiRouter, VariantGenerationInput};
 use crate::clock::Clock;
 use crate::domain::{
     build_idempotency_key, AccountVariant, AccountVariantPayload, AdapterPackStateResponse,
     AppSettingsView, ApproveCanonicalRequest, ApproveVariantRequest, Brief, BriefDetailResponse,
     BriefStatus, BrowserDraftPayload, BrowserOperation, BrowserProxyConfig, BrowserRunnerRequest,
-    CanaryProbeResult, CardRenderRequest, ChannelAccount, ChannelAccountStatus,
+    BrowserRunnerResponse, CanaryProbeResult, CardRenderRequest, ChannelAccount, ChannelAccountStatus,
     ComplianceGateReport, CreateBriefRequest, CredentialResetRequest, CredentialResetResponse,
     DeduplicationGateReport, DraftDelivery, DraftDeliveryStatus, EnvironmentPreflightProbeOutput,
     EnvironmentPreflightReport, EnvironmentPreflightStatus, ExecutionBackend, Persona,
@@ -29,16 +29,21 @@ use crate::domain::{
 use crate::error::CoreError;
 use crate::gates::{
     compute_phash_64, evaluate_compliance_gate, evaluate_deduplication_gate,
-    variant_text_for_embedding, DeduplicationThresholds,
+    variant_text_for_embedding, DeduplicationThresholds, TextEmbedding,
 };
 use crate::keyring::{reset_encrypted_credentials, KeyringStore};
-use crate::preflight::{evaluate_environment_preflight, EnvironmentPreflightInput};
-use crate::runners::{BrowserRunner, CardRenderer};
+use crate::preflight::{
+    evaluate_environment_preflight, preflight_needs_refresh, require_ready_preflight,
+    EnvironmentPreflightInput,
+};
+use crate::runners::{BrowserRunner, CardRenderer, CoordinatedBrowserRunner};
 use crate::shutdown::ShutdownCoordinator;
-use crate::store::{LeasedDelivery, Store};
+use crate::store::{DeliveryReconciliation, LeasedDelivery, Store};
 
 const MAX_GATE_RETRIES: u32 = 2;
 const MAX_TRANSIENT_DELIVERY_ATTEMPTS: u32 = 5;
+const DELIVERY_LEASE_SAFETY_MARGIN: Duration = Duration::seconds(5);
+const DELIVERY_PREPARATION_RETRY_DELAY: Duration = Duration::seconds(30);
 
 #[derive(Debug, Clone)]
 pub struct OrchestratorConfig {
@@ -126,7 +131,7 @@ fn env_f32(key: &str, default: f32) -> f32 {
 pub struct Orchestrator {
     pub store: Store,
     pub ai_router: AiRouter,
-    pub browser_runner: Arc<dyn BrowserRunner>,
+    browser_runner: Arc<CoordinatedBrowserRunner>,
     pub card_renderer: Arc<dyn CardRenderer>,
     pub clock: Arc<dyn Clock>,
     pub config: OrchestratorConfig,
@@ -134,7 +139,7 @@ pub struct Orchestrator {
     pub manifest_client: Arc<dyn AdapterPackManifestClient>,
     pub keyring: Option<Arc<dyn KeyringStore>>,
     pub shutdown: ShutdownCoordinator,
-    browser_semaphore: Arc<Semaphore>,
+    scheduler_lock: Arc<Mutex<()>>,
     webhook_client: Client,
 }
 
@@ -147,7 +152,10 @@ impl Orchestrator {
         clock: Arc<dyn Clock>,
         config: OrchestratorConfig,
     ) -> Self {
-        let concurrency = config.max_concurrent_browsers.max(1);
+        let browser_runner = Arc::new(CoordinatedBrowserRunner::new(
+            browser_runner,
+            config.max_concurrent_browsers,
+        ));
         let webhook_client = Client::builder()
             .timeout(std::time::Duration::from_secs(3))
             .build()
@@ -163,7 +171,7 @@ impl Orchestrator {
             manifest_client: Arc::new(HttpAdapterPackManifestClient::default()),
             keyring: None,
             shutdown: ShutdownCoordinator::new(),
-            browser_semaphore: Arc::new(Semaphore::new(concurrency)),
+            scheduler_lock: Arc::new(Mutex::new(())),
             webhook_client,
         }
     }
@@ -256,20 +264,23 @@ impl Orchestrator {
         &self,
         account_id: &str,
     ) -> Result<EnvironmentPreflightReport, CoreError> {
+        let account = self.store.get_account(account_id)?;
+        self.run_preflight_for_account(&account).await
+    }
+
+    async fn run_preflight_for_account(
+        &self,
+        account: &ChannelAccount,
+    ) -> Result<EnvironmentPreflightReport, CoreError> {
         let _in_flight = self
             .shutdown
             .try_enter_in_flight()
             .ok_or_else(|| CoreError::Conflict("应用正在退出，已停止新的环境预检任务".to_string()))?;
 
-        let account = self.store.get_account(account_id)?;
-        let req = self.build_browser_request(&account, BrowserOperation::EnvironmentPreflight, None)?;
-
-        let _permit = self
-            .browser_semaphore
-            .acquire()
-            .await
-            .map_err(|e| CoreError::Runner(format!("semaphore closed: {e}")))?;
-        let resp = self.browser_runner.execute(req).await?;
+        let account_id = &account.id;
+        let resp = self
+            .run_bound_account_browser(account, BrowserOperation::EnvironmentPreflight)
+            .await?;
         let now = self.clock.now();
 
         let probe = if let Some(p) = resp.preflight_probe {
@@ -301,13 +312,13 @@ impl Orchestrator {
 
         let siblings = self.store.list_sibling_preflight_snapshots(account_id)?;
         let report = evaluate_environment_preflight(EnvironmentPreflightInput {
-            account: &account,
+            account,
             probe: &probe,
             sibling_accounts: &siblings,
             checked_at: now,
         });
 
-        self.store.save_account_preflight(account_id, &report)?;
+        self.store.save_account_preflight(account, &report)?;
         self.store.record_audit_event(
             "environment_preflight_completed",
             "channel_account",
@@ -336,35 +347,47 @@ impl Orchestrator {
     }
 
     async fn ensure_preflight_ready(&self, account: &ChannelAccount) -> Result<(), CoreError> {
-        if account.last_preflight_status == Some(EnvironmentPreflightStatus::Fail) {
-            return Err(CoreError::Validation(format!(
-                "账号「{}」最近一次环境预检未通过（fail），请先修复阻断项并重新执行环境预检",
-                account.display_name
-            )));
+        let account = self.store.get_account_for_binding(account)?;
+        if preflight_needs_refresh(&account, self.clock.now(), self.preflight_validity())? {
+            self.run_preflight_for_account(&account).await?;
+            self.verify_preflight_before_browser_start(&account)?;
         }
-
-        if !self.config.enforce_preflight_before_exec {
-            return Ok(());
-        }
-
-        let now = self.clock.now();
-        let validity = Duration::hours(self.config.preflight_validity_hours.max(1));
-        let needs_refresh = match account.last_preflight_at {
-            None => true,
-            Some(ts) => now - ts >= validity,
-        };
-
-        if needs_refresh {
-            let report = self.run_environment_preflight(&account.id).await?;
-            if report.status == EnvironmentPreflightStatus::Fail {
-                return Err(CoreError::Validation(format!(
-                    "账号「{}」环境预检阻断执行（fail），请检查预检报告中的失败项",
-                    account.display_name
-                )));
-            }
-        }
-
         Ok(())
+    }
+
+    fn verify_preflight_before_browser_start(
+        &self,
+        account: &ChannelAccount,
+    ) -> Result<(), CoreError> {
+        let current = self.store.get_account_for_binding(account)?;
+        require_ready_preflight(&current, self.clock.now(), self.preflight_validity())
+    }
+
+    fn preflight_validity(&self) -> Option<Duration> {
+        self.config.enforce_preflight_before_exec
+            .then(|| Duration::hours(self.config.preflight_validity_hours.max(1)))
+    }
+
+    async fn run_bound_account_browser(
+        &self,
+        account: &ChannelAccount,
+        operation: BrowserOperation,
+    ) -> Result<BrowserRunnerResponse, CoreError> {
+        let prepared = self
+            .browser_runner
+            .prepare(
+                account.execution_backend,
+                account.external_profile_id.as_deref(),
+            )
+            .await?;
+        let current = self.store.get_account_for_binding(account)?;
+        let req = self.build_browser_request(&current, operation, None)?;
+        if operation == BrowserOperation::OpenInteractiveSession {
+            self.verify_preflight_before_browser_start(&current)?;
+        }
+        let response = prepared.execute(req).await;
+        self.store.get_account_for_binding(&current)?;
+        response
     }
 
     pub async fn login_account(&self, account_id: &str) -> Result<ChannelAccount, CoreError> {
@@ -375,15 +398,9 @@ impl Orchestrator {
 
         let account = self.store.get_account(account_id)?;
         self.ensure_preflight_ready(&account).await?;
-        let req =
-            self.build_browser_request(&account, BrowserOperation::OpenInteractiveSession, None)?;
-
-        let _permit = self
-            .browser_semaphore
-            .acquire()
-            .await
-            .map_err(|e| CoreError::Runner(format!("semaphore closed: {e}")))?;
-        let resp = self.browser_runner.execute(req).await?;
+        let resp = self
+            .run_bound_account_browser(&account, BrowserOperation::OpenInteractiveSession)
+            .await?;
         let now = self.clock.now();
 
         if !resp.ok {
@@ -408,13 +425,13 @@ impl Orchestrator {
         self.maybe_save_storage_state(&account, resp.updated_storage_state, now)?;
 
         self.store.transition_account_status(
-            account_id,
+            &account,
             ChannelAccountStatus::Active,
             None,
             now,
         )?;
         let updated = self.store.record_canary_result(
-            account_id,
+            &account,
             true,
             "interactive login verified session",
             now,
@@ -447,15 +464,10 @@ impl Orchestrator {
             )));
         }
 
-        let req =
-            self.build_browser_request(&account, BrowserOperation::OpenInteractiveSession, None)?;
-
-        let _permit = self
-            .browser_semaphore
-            .acquire()
-            .await
-            .map_err(|e| CoreError::Runner(format!("semaphore closed: {e}")))?;
-        let resp = self.browser_runner.execute(req).await?;
+        self.ensure_preflight_ready(&account).await?;
+        let resp = self
+            .run_bound_account_browser(&account, BrowserOperation::OpenInteractiveSession)
+            .await?;
         let now = self.clock.now();
 
         if !resp.ok {
@@ -470,13 +482,13 @@ impl Orchestrator {
         self.maybe_save_storage_state(&account, resp.updated_storage_state, now)?;
 
         self.store.transition_account_status(
-            account_id,
+            &account,
             ChannelAccountStatus::Active,
             None,
             now,
         )?;
         let updated = self.store.record_canary_result(
-            account_id,
+            &account,
             true,
             "operator resolved quarantine",
             now,
@@ -505,14 +517,9 @@ impl Orchestrator {
             .ok_or_else(|| CoreError::Conflict("应用正在退出，已停止新的金丝雀探针任务".to_string()))?;
 
         let account = self.store.get_account(account_id)?;
-        let req = self.build_browser_request(&account, BrowserOperation::VerifySession, None)?;
-
-        let _permit = self
-            .browser_semaphore
-            .acquire()
-            .await
-            .map_err(|e| CoreError::Runner(format!("semaphore closed: {e}")))?;
-        let resp = self.browser_runner.execute(req).await?;
+        let resp = self
+            .run_bound_account_browser(&account, BrowserOperation::VerifySession)
+            .await?;
         let now = self.clock.now();
 
         self.maybe_save_storage_state(&account, resp.updated_storage_state, now)?;
@@ -524,7 +531,6 @@ impl Orchestrator {
                 .is_none_or(|c| c.session_valid && c.dom_selectors_ok && c.api_reachable);
 
         if checks_passed {
-            let _ = self.store.record_adapter_pack_canary_outcome(false, now)?;
             let details = resp
                 .canary_checks
                 .as_ref()
@@ -533,7 +539,8 @@ impl Orchestrator {
                 .unwrap_or_else(|| "canary probe passed".to_string());
             let updated = self
                 .store
-                .record_canary_result(account_id, true, &details, now)?;
+                .record_canary_result(&account, true, &details, now)?;
+            let _ = self.store.record_adapter_pack_canary_outcome(false, now)?;
             self.store.record_audit_event(
                 "canary_probe_passed",
                 "channel_account",
@@ -563,7 +570,7 @@ impl Orchestrator {
 
         let mut updated = self
             .store
-            .record_canary_result(account_id, false, &detail_msg, now)?;
+            .record_canary_result(&account, false, &detail_msg, now)?;
 
         if err_code == Some(RunnerErrorCode::SelectorBroken) {
             if let Some((from_ver, to_ver)) =
@@ -652,103 +659,36 @@ impl Orchestrator {
         &self,
         req: UpdateAppSettingsRequest,
     ) -> Result<AppSettingsView, CoreError> {
-        let (mut stored, mut secrets) = self.store.load_app_settings()?;
-        stored.settings_mode = req.settings_mode;
-
-        if let Some(url) = req.simple_base_url {
-            stored.simple_base_url = url.trim().to_string();
-        }
-        if let Some(model) = req.simple_model {
-            stored.simple_model = model.trim().to_string();
-        }
-        if let Some(emb_model) = req.simple_embedding_model {
-            stored.simple_embedding_model = emb_model.trim().to_string();
-        }
-        if req.clear_simple_api_key {
-            secrets.simple_api_key = None;
-        } else if let Some(key) = req.simple_api_key {
-            let trimmed = key.trim().to_string();
-            if !trimmed.is_empty() {
-                secrets.simple_api_key = Some(trimmed);
-            }
-        }
-
-        if let Some(cw) = req.canonical_writer {
-            stored.canonical_base_url = cw.base_url.trim().to_string();
-            stored.canonical_model = cw.model.trim().to_string();
-            if cw.clear_api_key {
-                secrets.canonical_api_key = None;
-            } else if let Some(k) = cw.api_key.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
-                secrets.canonical_api_key = Some(k);
-            }
-        }
-        if let Some(va) = req.variant_adapter {
-            stored.variant_base_url = va.base_url.trim().to_string();
-            stored.variant_model = va.model.trim().to_string();
-            if va.clear_api_key {
-                secrets.variant_api_key = None;
-            } else if let Some(k) = va.api_key.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
-                secrets.variant_api_key = Some(k);
-            }
-        }
-        if let Some(emb) = req.embedding {
-            stored.embedding_base_url = emb.base_url.trim().to_string();
-            stored.embedding_model = emb.model.trim().to_string();
-            if emb.clear_api_key {
-                secrets.embedding_api_key = None;
-            } else if let Some(k) = emb.api_key.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
-                secrets.embedding_api_key = Some(k);
-            }
-        }
-        if let Some(img) = req.optional_image_gen {
-            let url = img.base_url.trim().to_string();
-            let model = img.model.trim().to_string();
-            stored.image_base_url = if url.is_empty() { None } else { Some(url) };
-            stored.image_model = if model.is_empty() { None } else { Some(model) };
-            if img.clear_api_key {
-                secrets.image_api_key = None;
-            } else if let Some(k) = img.api_key.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
-                secrets.image_api_key = Some(k);
-            }
-        }
-
-        if let Some(url) = req.adspower_api_url {
-            let trimmed = url.trim().to_string();
-            if !trimmed.is_empty() {
-                stored.adspower_api_url = trimmed;
-            }
-        }
-        if let Some(url) = req.bitbrowser_api_url {
-            let trimmed = url.trim().to_string();
-            if !trimmed.is_empty() {
-                stored.bitbrowser_api_url = trimmed;
-            }
-        }
-        if let Some(path) = req.browser_executable_path {
-            let trimmed = path.trim().to_string();
-            stored.browser_executable_path = if trimmed.is_empty() {
-                None
-            } else {
-                Some(trimmed)
-            };
-        }
-        if let Some(url) = req.adapter_pack_manifest_url {
-            let trimmed = url.trim().to_string();
-            stored.adapter_pack_manifest_url = if trimmed.is_empty() {
-                None
-            } else {
-                Some(trimmed)
-            };
-        }
-        if let Some(url) = req.preflight_egress_probe_url {
-            let trimmed = url.trim().to_string();
-            if !trimmed.is_empty() {
-                stored.preflight_egress_probe_url = trimmed;
-            }
-        }
-
         let now = self.clock.now();
-        self.store.save_app_settings(&stored, &secrets, now)?;
+        let stored = self.store.update_app_settings(now, |stored, secrets| {
+            update_stored_ai_settings(stored, secrets, &req);
+            if let Some(url) = req.adspower_api_url {
+                let trimmed = url.trim().to_string();
+                if !trimmed.is_empty() {
+                    stored.adspower_api_url = trimmed;
+                }
+            }
+            if let Some(url) = req.bitbrowser_api_url {
+                let trimmed = url.trim().to_string();
+                if !trimmed.is_empty() {
+                    stored.bitbrowser_api_url = trimmed;
+                }
+            }
+            if let Some(path) = req.browser_executable_path {
+                let trimmed = path.trim().to_string();
+                stored.browser_executable_path = (!trimmed.is_empty()).then_some(trimmed);
+            }
+            if let Some(url) = req.adapter_pack_manifest_url {
+                let trimmed = url.trim().to_string();
+                stored.adapter_pack_manifest_url = (!trimmed.is_empty()).then_some(trimmed);
+            }
+            if let Some(url) = req.preflight_egress_probe_url {
+                let trimmed = url.trim().to_string();
+                if !trimmed.is_empty() {
+                    stored.preflight_egress_probe_url = trimmed;
+                }
+            }
+        })?;
         self.store.record_audit_event(
             "app_settings_updated",
             "system",
@@ -988,6 +928,41 @@ impl Orchestrator {
         })
     }
 
+    async fn evaluate_variant_deduplication(
+        &self,
+        brief_id: &str,
+        account_id: &str,
+        payload: &AccountVariantPayload,
+        rendition: &PlatformRendition,
+        retry_count: u32,
+    ) -> Result<(TextEmbedding, DeduplicationGateReport), CoreError> {
+        let text = variant_text_for_embedding(
+            &payload.title,
+            &payload.body,
+            &payload.hashtags,
+            &payload.cards,
+        );
+        let embedding = self.ai_router.embed_text(&text).await?;
+        let mut references = self
+            .store
+            .list_sibling_dedup_refs(brief_id, &rendition.variant_id)?;
+        references.extend(self.store.list_account_history_dedup_refs(
+            account_id,
+            self.clock.now() - Duration::days(30),
+            Some(&rendition.variant_id),
+        )?);
+        let report = evaluate_deduplication_gate(
+            &text,
+            &embedding,
+            &rendition.image_phashes,
+            &references,
+            self.config.dedup_thresholds,
+            retry_count,
+            false,
+        );
+        Ok((embedding, report))
+    }
+
     async fn fan_out_brief(&self, brief_id: &str) -> Result<Brief, CoreError> {
         let brief = self.store.get_brief(brief_id)?;
         let canonical = brief.canonical_asset.clone().ok_or_else(|| {
@@ -1004,7 +979,7 @@ impl Orchestrator {
             let mut last_payload: Option<AccountVariantPayload> = None;
             let mut last_compliance: Option<ComplianceGateReport> = None;
             let mut last_dedup: Option<DeduplicationGateReport> = None;
-            let mut last_embedding: Option<Vec<f32>> = None;
+            let mut last_embedding: Option<TextEmbedding> = None;
             let mut final_retry_count = 0_u32;
 
             for attempt in 0..=MAX_GATE_RETRIES {
@@ -1054,11 +1029,6 @@ impl Orchestrator {
                     )
                     .await?;
 
-                let embedding = self
-                    .ai_router
-                    .embed_text(&variant_text_for_embedding(&payload))
-                    .await?;
-
                 let compliance_report = evaluate_compliance_gate(
                     &payload,
                     ai_disclosure_enabled,
@@ -1066,26 +1036,16 @@ impl Orchestrator {
                     &compliance_rules,
                 );
 
-                let now = self.clock.now();
-                let mut dedup_refs = self
-                    .store
-                    .list_sibling_dedup_refs(&brief.id, &variant_id)?;
-                let history_since = now - Duration::days(30);
-                dedup_refs.extend(self.store.list_account_history_dedup_refs(
-                    &account.id,
-                    history_since,
-                    Some(&variant_id),
-                )?);
-
                 let is_last_attempt = attempt == MAX_GATE_RETRIES;
-                let prelim_dedup = evaluate_deduplication_gate(
-                    &embedding,
-                    &rendition.image_phashes,
-                    &dedup_refs,
-                    self.config.dedup_thresholds,
-                    attempt,
-                    false,
-                );
+                let (embedding, prelim_dedup) = self
+                    .evaluate_variant_deduplication(
+                        &brief.id,
+                        &account.id,
+                        &payload,
+                        &rendition,
+                        attempt,
+                    )
+                    .await?;
 
                 let gates_passed = compliance_report.passed && prelim_dedup.passed;
                 let dedup_report = DeduplicationGateReport {
@@ -1156,7 +1116,7 @@ impl Orchestrator {
                 final_retry_count,
                 last_compliance.as_ref(),
                 last_dedup.as_ref(),
-                last_embedding.as_deref(),
+                last_embedding.as_ref(),
                 now,
             )?;
         }
@@ -1224,11 +1184,6 @@ impl Orchestrator {
             )
             .await?;
 
-        let embedding = self
-            .ai_router
-            .embed_text(&variant_text_for_embedding(&payload))
-            .await?;
-
         let compliance_rules = self.store.list_compliance_rules()?;
         let compliance_report = evaluate_compliance_gate(
             &payload,
@@ -1237,23 +1192,16 @@ impl Orchestrator {
             &compliance_rules,
         );
 
+        let (embedding, dedup_report) = self
+            .evaluate_variant_deduplication(
+                &existing.brief_id,
+                &account.id,
+                &payload,
+                &rendition,
+                existing.retry_count,
+            )
+            .await?;
         let now = self.clock.now();
-        let mut dedup_refs = self
-            .store
-            .list_sibling_dedup_refs(&existing.brief_id, variant_id)?;
-        dedup_refs.extend(self.store.list_account_history_dedup_refs(
-            &account.id,
-            now - Duration::days(30),
-            Some(variant_id),
-        )?);
-        let dedup_report = evaluate_deduplication_gate(
-            &embedding,
-            &rendition.image_phashes,
-            &dedup_refs,
-            self.config.dedup_thresholds,
-            existing.retry_count,
-            false,
-        );
 
         let updated = self.store.upsert_variant(
             variant_id,
@@ -1396,6 +1344,7 @@ impl Orchestrator {
     // --- Scheduler, Delivery Execution & Reconciliation ---
 
     pub async fn scheduler_tick(&self) -> Result<SchedulerTickReport, CoreError> {
+        let scheduler_tick = Arc::new(self.scheduler_lock.clone().lock_owned().await);
         if self.shutdown.is_shutting_down() {
             return Ok(SchedulerTickReport {
                 recovered_count: 0,
@@ -1448,8 +1397,13 @@ impl Orchestrator {
         }
 
         // 4. Acquire due `scheduled` leases with per-lease fencing tokens.
-        let leased = self.store.acquire_due_delivery_leases_fenced(
-            now,
+        if self.config.lease_duration_secs <= 0 {
+            return Err(CoreError::Config(
+                "LEASE_DURATION_SECS must be positive".to_string(),
+            ));
+        }
+        let leased = self.store.acquire_due_delivery_leases_with_clock(
+            || self.clock.now(),
             &self.config.worker_id,
             self.config.lease_duration_secs,
             self.config.max_concurrent_browsers,
@@ -1459,15 +1413,20 @@ impl Orchestrator {
         let mut handles = Vec::with_capacity(leased.len());
         for leased_item in leased {
             let this = self.clone();
+            let scheduler_tick = scheduler_tick.clone();
             handles.push(tokio::spawn(async move {
+                // An interrupted HTTP tick must still hold off recovery until the workers stop.
+                let _scheduler_tick = scheduler_tick;
                 this.execute_leased_delivery(leased_item).await
             }));
         }
 
         let mut deliveries_processed = 0;
         for handle in handles {
-            if let Ok(Ok(())) = handle.await {
-                deliveries_processed += 1;
+            match handle.await {
+                Ok(Ok(())) => deliveries_processed += 1,
+                Ok(Err(err)) => tracing::warn!(error = %err, "leased delivery did not complete"),
+                Err(err) => tracing::error!(error = %err, "leased delivery worker exited"),
             }
         }
 
@@ -1485,35 +1444,40 @@ impl Orchestrator {
         req: ReconcileDeliveryRequest,
     ) -> Result<DraftDelivery, CoreError> {
         let delivery = self.store.get_delivery(delivery_id)?;
+        if !matches!(
+            delivery.status,
+            DraftDeliveryStatus::Ambiguous | DraftDeliveryStatus::NeedsManualReconciliation
+        ) {
+            return Err(CoreError::InvalidTransition(format!(
+                "delivery '{delivery_id}' in status '{}' cannot be reconciled",
+                delivery.status.as_str()
+            )));
+        }
+        let account = self.store.get_account(&delivery.account_id)?;
+        let reconciliation = DeliveryReconciliation {
+            delivery: &delivery,
+            account: &account,
+            updated_storage_state: None,
+        };
         let resolution = req.resolution.unwrap_or(ReconcileResolution::Probe);
         let now = self.clock.now();
 
         match resolution {
             ReconcileResolution::Probe => {
-                if !matches!(
-                    delivery.status,
-                    DraftDeliveryStatus::Ambiguous | DraftDeliveryStatus::NeedsManualReconciliation
-                ) {
-                    return Err(CoreError::InvalidTransition(format!(
-                        "delivery '{delivery_id}' in status '{}' cannot be reconciled",
-                        delivery.status.as_str()
-                    )));
-                }
-                if delivery.status == DraftDeliveryStatus::NeedsManualReconciliation {
-                    self.store.transition_delivery(
-                        delivery_id,
+                let delivery = if delivery.status == DraftDeliveryStatus::NeedsManualReconciliation {
+                    self.store.transition_delivery_for_reconciliation(
+                        reconciliation,
                         DraftDeliveryStatus::Ambiguous,
                         None,
                         false,
-                        false,
-                        req.note.clone(),
+                        req.note,
                         None,
-                        true,
                         now,
-                    )?;
-                }
-                let refreshed = self.store.get_delivery(delivery_id)?;
-                self.reconcile_delivery_via_probe(&refreshed).await
+                    )?
+                } else {
+                    delivery
+                };
+                self.reconcile_delivery_via_probe(&delivery).await
             }
             ReconcileResolution::MarkDelivered => {
                 let remote_id = req.remote_draft_id.filter(|s| !s.trim().is_empty()).ok_or_else(
@@ -1523,15 +1487,13 @@ impl Orchestrator {
                         )
                     },
                 )?;
-                let updated = self.store.transition_delivery(
-                    delivery_id,
+                let updated = self.store.transition_delivery_for_reconciliation(
+                    reconciliation,
                     DraftDeliveryStatus::Delivered,
                     Some(remote_id.clone()),
                     false,
-                    false,
                     None,
                     None,
-                    true,
                     now,
                 )?;
                 self.store.record_audit_event(
@@ -1547,15 +1509,13 @@ impl Orchestrator {
                 Ok(updated)
             }
             ReconcileResolution::MarkAbsentRetry => {
-                let updated = self.store.transition_delivery(
-                    delivery_id,
+                let updated = self.store.transition_delivery_for_reconciliation(
+                    reconciliation,
                     DraftDeliveryStatus::Scheduled,
                     None,
                     false,
-                    false,
                     req.note.clone(),
                     Some(now),
-                    true,
                     now,
                 )?;
                 self.store.record_audit_event(
@@ -1571,17 +1531,15 @@ impl Orchestrator {
                 Ok(updated)
             }
             ReconcileResolution::MarkFailed => {
-                let updated = self.store.transition_delivery(
-                    delivery_id,
+                let updated = self.store.transition_delivery_for_reconciliation(
+                    reconciliation,
                     DraftDeliveryStatus::FailedPermanent,
                     None,
-                    false,
                     false,
                     req.note
                         .clone()
                         .or_else(|| Some("marked failed by operator".to_string())),
                     None,
-                    true,
                     now,
                 )?;
                 self.store.record_audit_event(
@@ -1603,11 +1561,12 @@ impl Orchestrator {
         let LeasedDelivery {
             delivery,
             lease_token,
-        } = leased;
+            lease_expires_at,
+        } = &leased;
         let lease_owner = Some(lease_token.as_str());
 
-        let Some(_in_flight) = self.shutdown.try_enter_in_flight() else {
-            let _ = self.store.transition_delivery_fenced(
+        let release_for_shutdown = || {
+            match self.store.transition_delivery_fenced(
                 &delivery.id,
                 DraftDeliveryStatus::Scheduled,
                 None,
@@ -1618,8 +1577,13 @@ impl Orchestrator {
                 true,
                 lease_owner,
                 self.clock.now(),
-            );
-            return Ok(());
+            ) {
+                Ok(_) | Err(CoreError::Conflict(_)) => Ok(()),
+                Err(err) => Err(err),
+            }
+        };
+        let Some(_in_flight) = self.shutdown.try_enter_in_flight() else {
+            return release_for_shutdown();
         };
 
         let account = self.store.get_account(&delivery.account_id)?;
@@ -1639,40 +1603,87 @@ impl Orchestrator {
             return Ok(());
         }
 
-        if let Err(preflight_err) = self.ensure_preflight_ready(&account).await {
-            let now = self.clock.now();
-            self.store.transition_delivery_fenced(
-                &delivery.id,
-                DraftDeliveryStatus::Scheduled,
-                None,
-                false,
-                false,
-                Some(preflight_err.to_string()),
-                None,
-                true,
-                lease_owner,
-                now,
-            )?;
-            self.store.record_audit_event(
-                "delivery_blocked_by_preflight",
-                "draft_delivery",
-                &delivery.id,
-                Some(&account.id),
-                "error",
-                &preflight_err.to_string(),
-                json!({ "idempotency_key": delivery.idempotency_key }),
-                now,
-            )?;
-            return Ok(());
+        let defer_expired_lease = || {
+            self.defer_delivery_before_submit(
+                &leased,
+                "delivery_lease_window_exhausted",
+                "delivery lease safety window exhausted before submission",
+            )
+        };
+        let capped_lease_secs = self
+            .config
+            .lease_duration_secs
+            .min(DELIVERY_LEASE_SAFETY_MARGIN.num_seconds() * 2);
+        let safety_margin = Duration::seconds(capped_lease_secs) / 2;
+        let Some(lease_stop_at) = lease_expires_at.checked_sub_signed(safety_margin) else {
+            return defer_expired_lease();
+        };
+        let project_deadline = || {
+            let sampled_at = tokio::time::Instant::now();
+            (lease_stop_at - self.clock.now())
+                .to_std()
+                .ok()
+                .and_then(|remaining| sampled_at.checked_add(remaining))
+                .filter(|deadline| sampled_at < *deadline)
+        };
+        let Some(initial_deadline) = project_deadline() else {
+            return defer_expired_lease();
+        };
+        let lease_deadline = || {
+            project_deadline()
+                .map(|projected| initial_deadline.min(projected))
+                .filter(|deadline| tokio::time::Instant::now() < *deadline)
+        };
+        match tokio::time::timeout_at(initial_deadline, self.ensure_preflight_ready(&account)).await
+        {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => {
+                return self.defer_delivery_before_submit(
+                    &leased,
+                    "delivery_blocked_by_preflight",
+                    &err.to_string(),
+                );
+            }
+            Err(_) => return defer_expired_lease(),
+        }
+        if self.shutdown.is_shutting_down() {
+            return release_for_shutdown();
         }
 
-        let _permit = self
-            .browser_semaphore
-            .acquire()
-            .await
-            .map_err(|e| CoreError::Runner(format!("semaphore closed: {e}")))?;
+        let Some(deadline) = lease_deadline() else {
+            return defer_expired_lease();
+        };
+        let prepared = match tokio::time::timeout_at(
+            deadline,
+            self.browser_runner.prepare(
+                account.execution_backend,
+                account.external_profile_id.as_deref(),
+            ),
+        )
+        .await
+        {
+            Ok(Ok(prepared)) => prepared,
+            Ok(Err(err)) => {
+                return self.defer_delivery_before_submit(
+                    &leased,
+                    "delivery_preparation_failed",
+                    &err.to_string(),
+                );
+            }
+            Err(_) => return defer_expired_lease(),
+        };
+        if self.shutdown.is_shutting_down() {
+            return release_for_shutdown();
+        }
 
-        let account = self.store.get_account(&delivery.account_id)?;
+        let account = self.store.get_account_for_binding(&account)?;
+        if account.status != ChannelAccountStatus::Active {
+            return self.defer_delivery_before_submit(
+                &leased,
+                "delivery_preparation_failed",
+                "account no longer active; delivery returned to queue",
+            );
+        }
         let variant = self.store.get_variant(&delivery.variant_id)?;
         let rendition = self.store.get_rendition(&delivery.rendition_id)?;
 
@@ -1682,7 +1693,7 @@ impl Orchestrator {
             .map(|f| f.path.clone())
             .collect();
 
-        let req = self.build_browser_request(
+        let req = match self.build_browser_request(
             &account,
             BrowserOperation::UploadAndSaveDraft,
             Some(BrowserDraftPayload {
@@ -1693,7 +1704,19 @@ impl Orchestrator {
                 image_paths,
                 ai_disclosure_enabled: rendition.ai_disclosure_enabled,
             }),
-        )?;
+        ) {
+            Ok(req) => req,
+            Err(err) => {
+                return self.defer_delivery_before_submit(
+                    &leased,
+                    "delivery_preparation_failed",
+                    &err.to_string(),
+                );
+            }
+        };
+        if lease_deadline().is_none() {
+            return defer_expired_lease();
+        }
 
         // Persist `uploading` then `submitting` BEFORE invoking the browser runner so an
         // abrupt `kill -9` during `upload_and_save_draft` always recovers to `ambiguous`.
@@ -1709,32 +1732,49 @@ impl Orchestrator {
             lease_owner,
             self.clock.now(),
         )?;
-        self.store.transition_delivery_fenced(
-            &delivery.id,
-            DraftDeliveryStatus::Submitting,
-            None,
-            true,
-            false,
-            None,
-            None,
-            false,
-            lease_owner,
-            self.clock.now(),
-        )?;
+        if self.shutdown.is_shutting_down() {
+            return release_for_shutdown();
+        }
+        if lease_deadline().is_none() {
+            return defer_expired_lease();
+        }
+        if let Err(err) = self.store.transition_delivery_to_submitting(
+            &leased,
+            account.binding_revision,
+            self.preflight_validity(),
+            || {
+                let now = self.clock.now();
+                if self.shutdown.is_shutting_down() || lease_deadline().is_none() {
+                    return Err(CoreError::Conflict(
+                        "delivery admission window closed before submission".to_string(),
+                    ));
+                }
+                Ok(now)
+            },
+        ) {
+            return self.defer_delivery_before_submit(
+                &leased,
+                "delivery_submission_blocked",
+                &err.to_string(),
+            );
+        }
 
-        // Bound execution strictly below lease_duration_secs so dropping the future kills
-        // any lingering subprocess (`kill_on_drop(true)`) before lease expiry can re-lease.
-        let max_exec_secs = self.config.lease_duration_secs.saturating_sub(5).max(1) as u64;
-        let runner_res = match tokio::time::timeout(
-            std::time::Duration::from_secs(max_exec_secs),
-            self.browser_runner.execute(req),
-        )
-        .await
-        {
-            Ok(res) => res,
-            Err(_) => Err(CoreError::Runner(format!(
-                "delivery runner exceeded lease safety window ({max_exec_secs}s); aborted prior to lease expiry"
-            ))),
+        let runner_res = if self.shutdown.is_shutting_down() {
+            Err(CoreError::Runner(
+                "shutdown began before delivery runner started".to_string(),
+            ))
+        } else if let Some(deadline) = lease_deadline() {
+            tokio::select! {
+                biased;
+                () = tokio::time::sleep_until(deadline) => {
+                    Err(CoreError::Runner("delivery runner exceeded lease safety window".to_string()))
+                }
+                result = prepared.execute(req) => result,
+            }
+        } else {
+            Err(CoreError::Runner(
+                "delivery lease safety window exhausted before the runner started".to_string(),
+            ))
         };
         let now = self.clock.now();
 
@@ -1996,6 +2036,39 @@ impl Orchestrator {
         Ok(())
     }
 
+    fn defer_delivery_before_submit(
+        &self,
+        leased: &LeasedDelivery,
+        event_type: &str,
+        reason: &str,
+    ) -> Result<(), CoreError> {
+        let now = self.clock.now();
+        let delivery = &leased.delivery;
+        self.store.transition_delivery_fenced(
+            &delivery.id,
+            DraftDeliveryStatus::Scheduled,
+            None,
+            false,
+            false,
+            Some(reason.to_string()),
+            Some(now + DELIVERY_PREPARATION_RETRY_DELAY),
+            true,
+            Some(&leased.lease_token),
+            now,
+        )?;
+        self.store.record_audit_event(
+            event_type,
+            "draft_delivery",
+            &delivery.id,
+            Some(&delivery.account_id),
+            "error",
+            reason,
+            json!({ "idempotency_key": delivery.idempotency_key }),
+            now,
+        )?;
+        Ok(())
+    }
+
     async fn reconcile_delivery_via_probe(
         &self,
         delivery: &DraftDelivery,
@@ -2005,13 +2078,13 @@ impl Orchestrator {
             .try_enter_in_flight()
             .ok_or_else(|| CoreError::Conflict("应用正在退出，已暂停对账任务".to_string()))?;
 
-        let _permit = self
-            .browser_semaphore
-            .acquire()
-            .await
-            .map_err(|e| CoreError::Runner(format!("semaphore closed: {e}")))?;
-
         let account = self.store.get_account(&delivery.account_id)?;
+        let prepared = self
+            .browser_runner
+            .prepare(account.execution_backend, account.external_profile_id.as_deref())
+            .await?;
+        let account = self.store.get_account_for_binding(&account)?;
+        self.store.ensure_delivery_reconciliation_current(delivery, &account)?;
         let variant = self.store.get_variant(&delivery.variant_id)?;
         let rendition = self.store.get_rendition(&delivery.rendition_id)?;
 
@@ -2032,24 +2105,33 @@ impl Orchestrator {
             }),
         )?;
 
-        let resp_res = self.browser_runner.execute(req).await;
+        let resp_res = prepared.execute(req).await;
         let now = self.clock.now();
+        let response = resp_res.as_ref().ok();
+        let reconciliation = DeliveryReconciliation {
+            delivery,
+            account: &account,
+            updated_storage_state: response.and_then(|resp| resp.updated_storage_state.as_ref()),
+        };
 
-        if let Ok(ref resp) = resp_res {
-            let _ = self.maybe_save_storage_state(&account, resp.updated_storage_state.clone(), now);
-            if let Some(ref err) = resp.error {
-                if err.code.triggers_quarantine() {
-                    let reason = format!("{}: {}", err.code, err.message);
-                    let _ = self
-                        .quarantine_account(
-                            &account,
-                            &reason,
-                            json!({ "delivery_id": delivery.id, "source": "reconcile_draft" }),
-                        )
-                        .await;
-                    return self.store.get_delivery(&delivery.id);
-                }
-            }
+        if let Some(err) = response
+            .and_then(|resp| resp.error.as_ref())
+            .filter(|err| err.code.triggers_quarantine())
+        {
+            let reason = format!("{}: {}", err.code, err.message);
+            let updated = self.store.quarantine_account_for_reconciliation(
+                reconciliation,
+                reason.clone(),
+                now,
+            )?;
+            self.record_account_quarantine(
+                &account,
+                &reason,
+                json!({ "delivery_id": delivery.id, "source": "reconcile_draft" }),
+                now,
+            )
+            .await?;
+            return Ok(updated);
         }
 
         let status = match &resp_res {
@@ -2061,19 +2143,16 @@ impl Orchestrator {
 
         match status {
             ReconcileStatus::Found => {
-                let remote_id = resp_res
-                    .ok()
-                    .and_then(|r| r.remote_draft_id)
+                let remote_id = response
+                    .and_then(|r| r.remote_draft_id.clone())
                     .unwrap_or_else(|| format!("reconciled_{}", delivery.id));
-                let updated = self.store.transition_delivery(
-                    &delivery.id,
+                let updated = self.store.transition_delivery_for_reconciliation(
+                    reconciliation,
                     DraftDeliveryStatus::Delivered,
                     Some(remote_id.clone()),
-                    false,
                     true,
                     None,
                     None,
-                    true,
                     now,
                 )?;
                 self.store.record_audit_event(
@@ -2096,15 +2175,13 @@ impl Orchestrator {
             }
             ReconcileStatus::Absent => {
                 let backoff = self.backoff_with_jitter(delivery.attempt_count.max(1));
-                let updated = self.store.transition_delivery(
-                    &delivery.id,
+                let updated = self.store.transition_delivery_for_reconciliation(
+                    reconciliation,
                     DraftDeliveryStatus::Scheduled,
                     None,
-                    false,
                     true,
                     Some("reconciliation confirmed draft absent; rescheduled for retry".to_string()),
                     Some(now + backoff),
-                    true,
                     now,
                 )?;
                 self.store.record_audit_event(
@@ -2134,18 +2211,16 @@ impl Orchestrator {
                 };
 
                 if next_reconcile_attempts >= self.config.max_reconcile_attempts {
-                    let updated = self.store.transition_delivery(
-                        &delivery.id,
+                    let updated = self.store.transition_delivery_for_reconciliation(
+                        reconciliation,
                         DraftDeliveryStatus::NeedsManualReconciliation,
                         None,
-                        false,
                         true,
                         Some(format!(
                             "reconciliation indeterminate after {} attempts ({}); manual check required",
                             next_reconcile_attempts, err_detail
                         )),
                         None,
-                        true,
                         now,
                     )?;
                     self.store.record_audit_event(
@@ -2181,15 +2256,13 @@ impl Orchestrator {
                     .await;
                     Ok(updated)
                 } else {
-                    let updated = self.store.transition_delivery(
-                        &delivery.id,
+                    let updated = self.store.transition_delivery_for_reconciliation(
+                        reconciliation,
                         DraftDeliveryStatus::Ambiguous,
                         None,
-                        false,
                         true,
                         Some(err_detail.clone()),
                         None,
-                        true,
                         now,
                     )?;
                     self.store.record_audit_event(
@@ -2219,11 +2292,22 @@ impl Orchestrator {
     ) -> Result<ChannelAccount, CoreError> {
         let now = self.clock.now();
         let updated = self.store.transition_account_status(
-            &account.id,
+            account,
             ChannelAccountStatus::Quarantined,
             Some(reason.to_string()),
             now,
         )?;
+        self.record_account_quarantine(account, reason, details, now).await?;
+        Ok(updated)
+    }
+
+    async fn record_account_quarantine(
+        &self,
+        account: &ChannelAccount,
+        reason: &str,
+        details: Value,
+        now: DateTime<Utc>,
+    ) -> Result<(), CoreError> {
         self.store.record_audit_event(
             "AccountQuarantined",
             "channel_account",
@@ -2245,7 +2329,7 @@ impl Orchestrator {
             details,
         )
         .await;
-        Ok(updated)
+        Ok(())
     }
 
     async fn dispatch_webhook(
@@ -2381,12 +2465,15 @@ impl Orchestrator {
     ) -> Result<BrowserRunnerRequest, CoreError> {
         let active_pack = self.store.get_active_adapter_pack()?;
         let (stored_settings, _) = self.store.load_app_settings()?;
+        if account.execution_backend.is_external_antidetect() {
+            self.store.get_account_for_binding(account)?;
+        }
 
         let (proxy, storage_state, external_profile_id, backend_api_url, browser_executable_path) =
             match account.execution_backend {
                 ExecutionBackend::BuiltinBrowser => (
                     self.resolve_browser_proxy(account)?,
-                    self.store.get_account_storage_state(&account.id)?,
+                    self.store.get_account_storage_state(account)?,
                     None,
                     None,
                     stored_settings.browser_executable_path,
@@ -2444,7 +2531,7 @@ impl Orchestrator {
         }
         if let Some(val) = state {
             self.store
-                .save_account_storage_state(&account.id, &val, now)?;
+                .save_account_storage_state(account, &val, now)?;
         }
         Ok(())
     }

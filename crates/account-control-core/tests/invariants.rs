@@ -529,6 +529,7 @@ fn phase15_preflight_all_5_hard_blockers_and_4_soft_warnings() {
             None
         },
         is_dev_direct: dev_direct,
+        binding_revision: 0,
         quarantine_reason: None,
         last_canary_at: None,
         last_canary_ok: None,
@@ -568,6 +569,76 @@ fn phase15_preflight_all_5_hard_blockers_and_4_soft_warnings() {
     assert_eq!(pass_report.status, EnvironmentPreflightStatus::Pass);
     assert_eq!(pass_report.checks.len(), 9);
     assert!(pass_report.checks.iter().all(|c| c.severity == PreflightSeverity::Pass));
+
+    for backend in [
+        ExecutionBackend::BuiltinBrowser,
+        ExecutionBackend::Adspower,
+        ExecutionBackend::Bitbrowser,
+    ] {
+        let account = make_account("egress-required", backend, false);
+        for ip in [
+            None,
+            Some(""),
+            Some(" \t"),
+            Some("999.0.0.1"),
+            Some("fe80::1%eth0"),
+        ] {
+            let probe = EnvironmentPreflightProbeOutput {
+                observed_egress_ip: ip.map(str::to_string),
+                ..clean_probe.clone()
+            };
+            let report = evaluate_environment_preflight(EnvironmentPreflightInput {
+                account: &account,
+                probe: &probe,
+                sibling_accounts: &[],
+                checked_at: now,
+            });
+            assert_eq!(
+                report.status,
+                EnvironmentPreflightStatus::Fail,
+                "{backend:?} {ip:?}"
+            );
+            assert!(report.observed_egress_ip.is_none(), "{backend:?} {ip:?}");
+            let check = report
+                .checks
+                .iter()
+                .find(|c| c.id == "egress_ip_uniqueness")
+                .unwrap();
+            assert_eq!(
+                check.severity,
+                PreflightSeverity::Fail,
+                "{backend:?} {ip:?}"
+            );
+            assert!(!check.passed);
+        }
+    }
+
+    let dev_account = make_account("developer", ExecutionBackend::BuiltinBrowser, true);
+    let dev_report = evaluate_environment_preflight(EnvironmentPreflightInput {
+        account: &dev_account,
+        probe: &EnvironmentPreflightProbeOutput::default(),
+        sibling_accounts: &[],
+        checked_at: now,
+    });
+    assert_eq!(dev_report.status, EnvironmentPreflightStatus::Pass);
+    assert!(dev_report.observed_egress_ip.is_none());
+
+    let ipv6_probe = EnvironmentPreflightProbeOutput {
+        proxy_reachable: true,
+        observed_egress_ip: Some(" 2001:DB8::42 ".to_string()),
+        ..EnvironmentPreflightProbeOutput::default()
+    };
+    let ipv6_report = evaluate_environment_preflight(EnvironmentPreflightInput {
+        account: &acct_builtin,
+        probe: &ipv6_probe,
+        sibling_accounts: &[],
+        checked_at: now,
+    });
+    assert_eq!(ipv6_report.status, EnvironmentPreflightStatus::Pass);
+    assert_eq!(
+        ipv6_report.observed_egress_ip.as_deref(),
+        Some("2001:DB8::42")
+    );
 
     // Hard Blocker 1: proxy_connectivity
     let mut p1 = clean_probe.clone();
@@ -857,7 +928,7 @@ async fn phase15_shutdown_coordinator_drains_and_checkpoints_submitting_to_ambig
         )
         .unwrap();
     store
-        .transition_account_status(&acct.id, ChannelAccountStatus::Active, None, now)
+        .transition_account_status(&acct, ChannelAccountStatus::Active, None, now)
         .unwrap();
 
     let brief = store
@@ -1030,7 +1101,7 @@ fn formal_transition_delivery_cas_and_lease_fencing_protect_terminal_delivered()
         )
         .unwrap();
     store
-        .transition_account_status(&acct.id, ChannelAccountStatus::Active, None, now)
+        .transition_account_status(&acct, ChannelAccountStatus::Active, None, now)
         .unwrap();
 
     let brief = store

@@ -32,3 +32,4 @@ Preconditions:
 - If AI is not configured, `选题工作台` displays an amber banner with `前往系统设置`; submitting without AI settings fails.
 - Variant dispatch invokes the real `sidecar.cjs card-render` subprocess; offline Noto Sans SC or system CJK static `.otf`/`.ttf` fonts must be available or card rendering fails with `MissingCjkFontError`.
 - In the default mock AI run (`--mock-embedding 404`), `/v1/embeddings` intentionally returns HTTP `404 not_found_error` to prove chat-only providers do not break variant dispatch.
+- A provider switch or fallback must still detect duplicate copy from an earlier rendition. When the stored vectors cannot be compared, the text gate compares both texts with the same local algorithm.

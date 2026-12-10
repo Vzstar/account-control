@@ -6,10 +6,13 @@ use std::time::Duration;
 use account_control_core::ai_router::{AiEnvOverrides, AiRouter};
 use account_control_core::api::build_router;
 use account_control_core::clock::SystemClock;
+use account_control_core::data_dir::DataDirLock;
+use account_control_core::keyring::{
+    bootstrap_store_with_keyring, BootstrapVaultResult, EnvKeyringStore,
+};
 use account_control_core::orchestrator::{Orchestrator, OrchestratorConfig};
 use account_control_core::runners::{SubprocessBrowserRunner, SubprocessCardRenderer};
 use account_control_core::shutdown::ShutdownCoordinator;
-use account_control_core::store::Store;
 use account_control_core::vault::SecretVault;
 use chrono::Utc;
 use tracing::{error, info};
@@ -25,19 +28,29 @@ async fn main() {
         .init();
 
     // Fail fast if ACCOUNT_CONTROL_MASTER_KEY is missing or invalid (ADR-0005).
-    let vault = match SecretVault::from_env() {
-        Ok(v) => v,
-        Err(err) => {
-            eprintln!("FATAL: {err}");
-            std::process::exit(1);
-        }
-    };
+    if let Err(err) = SecretVault::from_env() {
+        eprintln!("FATAL: {err}");
+        std::process::exit(1);
+    }
 
     let data_dir = PathBuf::from(
         std::env::var("ACCOUNT_CONTROL_DATA_DIR").unwrap_or_else(|_| "./data".to_string()),
     );
+    let data_dir_lock = DataDirLock::acquire(&data_dir).unwrap_or_else(|err| {
+        eprintln!("FATAL: {err}");
+        std::process::exit(1);
+    });
     let db_path = data_dir.join("account_control.db");
-    let store = Store::open(&db_path, vault).expect("failed to open SQLite WAL database");
+    let (store, vault_state) = bootstrap_store_with_keyring(&db_path, &EnvKeyringStore::new())
+        .unwrap_or_else(|err| {
+            eprintln!("FATAL: {err}");
+            std::process::exit(1);
+        });
+    if let BootstrapVaultResult::RecoveryRequired { reason } = vault_state {
+        eprintln!("FATAL: {reason}");
+        std::process::exit(1);
+    }
+    let store = store.with_data_dir_lock(data_dir_lock);
 
     let ai_router = AiRouter::with_store(AiEnvOverrides::from_env(), store.clone())
         .expect("failed to initialize AI router");

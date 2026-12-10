@@ -2,6 +2,7 @@
 name = "account-control-desktop"
 version.workspace = true
 edition.workspace = true
+rust-version = "1.92"
 license.workspace = true
 
 [lib]
@@ -25,6 +26,7 @@ tauri = { version = "2", features = ["tray-icon"] }
 tokio = { version = "1", features = ["full"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+uuid = { version = "1", features = ["v4"] }
 
 [dev-dependencies]
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }

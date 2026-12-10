@@ -3,6 +3,7 @@ use std::str::FromStr;
 use std::sync::{Arc, Mutex, RwLock};
 
 use chrono::{DateTime, Duration, Utc};
+use rusqlite::types::ValueRef;
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -23,9 +24,11 @@ use crate::domain::{
     UpdateChannelAccountRequest, UpdatePersonaRequest, VariantStatus,
 };
 use crate::error::CoreError;
-use crate::gates::{default_prohibited_rules, DedupReference};
+use crate::gates::{
+    default_prohibited_rules, variant_text_for_embedding, DedupReference, TextEmbedding,
+};
 use crate::keyring::VAULT_SENTINEL_METADATA_KEY;
-use crate::preflight::SiblingPreflightSnapshot;
+use crate::preflight::{require_ready_preflight, SiblingPreflightSnapshot};
 use crate::vault::SecretVault;
 
 pub const DEFAULT_ADSPOWER_API_URL: &str = "http://127.0.0.1:50325";
@@ -33,6 +36,7 @@ pub const DEFAULT_BITBROWSER_API_URL: &str = "http://127.0.0.1:54345";
 pub const DEFAULT_EGRESS_PROBE_URL: &str = "https://api.ipify.org?format=json";
 const ADAPTER_CONSECUTIVE_BROKEN_META_KEY: &str = "adapter_pack_consecutive_selector_broken";
 const ADAPTER_ROLLBACK_THRESHOLD_META_KEY: &str = "adapter_pack_rollback_threshold";
+const DELIVERY_PREFLIGHT_FAILED: &str = "账号环境预检未通过，请修复阻断项并重新执行环境预检";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StoredAppSettings {
@@ -76,6 +80,25 @@ pub struct StoredAppSettings {
 pub struct LeasedDelivery {
     pub delivery: DraftDelivery,
     pub lease_token: String,
+    pub lease_expires_at: DateTime<Utc>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct DeliveryReconciliation<'a> {
+    pub delivery: &'a DraftDelivery,
+    pub account: &'a ChannelAccount,
+    pub updated_storage_state: Option<&'a Value>,
+}
+
+enum DeliveryTransitionGuard<'a> {
+    Unfenced,
+    Lease(&'a str),
+    Submit {
+        lease: &'a LeasedDelivery,
+        binding_revision: i64,
+        preflight_validity: Option<Duration>,
+    },
+    Reconciliation(DeliveryReconciliation<'a>),
 }
 
 fn default_adspower_url() -> String {
@@ -133,6 +156,71 @@ pub struct Store {
     conn: Arc<Mutex<Connection>>,
     vault: Arc<RwLock<Option<SecretVault>>>,
     recovery_reason: Arc<RwLock<Option<String>>>,
+    _data_dir_lock: Option<Arc<crate::data_dir::DataDirLock>>,
+}
+
+pub(crate) enum LegacyVaultContents<'a> {
+    Empty,
+    Authenticated(&'a SecretVault),
+    Locked,
+}
+
+pub(crate) struct VaultBootstrap<'a> {
+    conn: &'a Connection,
+}
+
+impl VaultBootstrap<'_> {
+    pub(crate) fn sentinel(&self) -> Result<Option<String>, CoreError> {
+        read_metadata(self.conn, VAULT_SENTINEL_METADATA_KEY)
+    }
+
+    pub(crate) fn write_sentinel(&self, value: &str) -> Result<(), CoreError> {
+        write_metadata(self.conn, VAULT_SENTINEL_METADATA_KEY, value)
+    }
+
+    pub(crate) fn check_legacy_contents<'a>(
+        &self,
+        vault: Option<&'a SecretVault>,
+    ) -> Result<LegacyVaultContents<'a>, CoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT credentials_ciphertext FROM proxy_endpoints WHERE credentials_ciphertext IS NOT NULL
+             UNION ALL
+             SELECT storage_state_ciphertext FROM channel_accounts WHERE storage_state_ciphertext IS NOT NULL
+             UNION ALL
+             SELECT api_keys_ciphertext FROM app_settings WHERE api_keys_ciphertext IS NOT NULL",
+        )?;
+        let mut rows = stmt.query([])?;
+        let mut contents = LegacyVaultContents::Empty;
+        while let Some(row) = rows.next()? {
+            let (Some(vault), ValueRef::Blob(ciphertext)) = (vault, row.get_ref(0)?) else {
+                return Ok(LegacyVaultContents::Locked);
+            };
+            if vault.decrypt(ciphertext).is_err() {
+                return Ok(LegacyVaultContents::Locked);
+            }
+            contents = LegacyVaultContents::Authenticated(vault);
+        }
+        Ok(contents)
+    }
+}
+
+fn read_metadata(conn: &Connection, key: &str) -> Result<Option<String>, CoreError> {
+    conn.query_row(
+        "SELECT value FROM metadata WHERE key = ?1",
+        params![key],
+        |row| row.get(0),
+    )
+    .optional()
+    .map_err(CoreError::from)
+}
+
+fn write_metadata(conn: &Connection, key: &str, value: &str) -> Result<(), CoreError> {
+    conn.execute(
+        "INSERT INTO metadata (key, value) VALUES (?1, ?2)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        params![key, value],
+    )?;
+    Ok(())
 }
 
 impl Store {
@@ -161,9 +249,16 @@ impl Store {
             conn: Arc::new(Mutex::new(conn)),
             vault: Arc::new(RwLock::new(vault)),
             recovery_reason: Arc::new(RwLock::new(None)),
+            _data_dir_lock: None,
         };
         store.migrate()?;
         Ok(store)
+    }
+
+    /// Retains an acquired data directory lock in this store and any clones created from it.
+    pub fn with_data_dir_lock(mut self, lock: crate::data_dir::DataDirLock) -> Self {
+        self._data_dir_lock = Some(Arc::new(lock));
+        self
     }
 
     fn require_vault(&self) -> Result<SecretVault, CoreError> {
@@ -208,23 +303,23 @@ impl Store {
 
     pub fn get_metadata(&self, key: &str) -> Result<Option<String>, CoreError> {
         let conn = self.conn.lock().expect("sqlite mutex poisoned");
-        conn.query_row(
-            "SELECT value FROM metadata WHERE key = ?1",
-            params![key],
-            |row| row.get(0),
-        )
-        .optional()
-        .map_err(CoreError::from)
+        read_metadata(&conn, key)
     }
 
     pub fn set_metadata(&self, key: &str, value: &str) -> Result<(), CoreError> {
         let conn = self.conn.lock().expect("sqlite mutex poisoned");
-        conn.execute(
-            "INSERT INTO metadata (key, value) VALUES (?1, ?2)
-             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-            params![key, value],
-        )?;
-        Ok(())
+        write_metadata(&conn, key, value)
+    }
+
+    pub(crate) fn with_vault_bootstrap<T>(
+        &self,
+        bootstrap: impl FnOnce(&VaultBootstrap<'_>) -> Result<T, CoreError>,
+    ) -> Result<T, CoreError> {
+        let mut conn = self.conn.lock().expect("sqlite mutex poisoned");
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let result = bootstrap(&VaultBootstrap { conn: &tx })?;
+        tx.commit()?;
+        Ok(result)
     }
 
     pub fn checkpoint_wal(&self) -> Result<(), CoreError> {
@@ -274,11 +369,7 @@ impl Store {
                 "UPDATE app_settings SET api_keys_ciphertext = NULL, updated_at = ?1",
                 params![now_str],
             )?;
-            tx.execute(
-                "INSERT INTO metadata (key, value) VALUES (?1, ?2)
-                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                params![VAULT_SENTINEL_METADATA_KEY, new_sentinel_b64],
-            )?;
+            write_metadata(&tx, VAULT_SENTINEL_METADATA_KEY, new_sentinel_b64)?;
             let event_id = Uuid::new_v4().to_string();
             tx.execute(
                 "INSERT INTO audit_events
@@ -305,7 +396,7 @@ impl Store {
     }
 
     fn migrate(&self) -> Result<(), CoreError> {
-        let conn = self.conn.lock().expect("sqlite mutex poisoned");
+        let mut conn = self.conn.lock().expect("sqlite mutex poisoned");
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS metadata (
                 key TEXT PRIMARY KEY,
@@ -400,6 +491,7 @@ impl Store {
                 compliance_report_json TEXT,
                 deduplication_report_json TEXT,
                 embedding_json TEXT,
+                embedding_space_json TEXT,
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL
             );
@@ -496,9 +588,23 @@ impl Store {
                 ON preflight_history(account_id, checked_at);",
         )?;
 
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let has_embedding_space: bool = tx.query_row(
+            "SELECT EXISTS (SELECT 1 FROM pragma_table_info('account_variants')
+             WHERE name = 'embedding_space_json')",
+            [],
+            |r| r.get(0),
+        )?;
+        if !has_embedding_space {
+            tx.execute(
+                "ALTER TABLE account_variants ADD COLUMN embedding_space_json TEXT",
+                [],
+            )?;
+        }
+
         // Phase 1 -> Phase 1.5 additive column migrations on channel_accounts.
         let existing_cols: Vec<String> = {
-            let mut stmt = conn.prepare("PRAGMA table_info(channel_accounts)")?;
+            let mut stmt = tx.prepare("PRAGMA table_info(channel_accounts)")?;
             let rows = stmt
                 .query_map([], |r| r.get::<_, String>(1))?
                 .collect::<Result<Vec<_>, _>>()?;
@@ -506,7 +612,7 @@ impl Store {
         };
         let ensure_col = |col_name: &str, alter_sql: &str| -> Result<(), CoreError> {
             if !existing_cols.iter().any(|c| c == col_name) {
-                conn.execute(alter_sql, [])?;
+                tx.execute(alter_sql, [])?;
             }
             Ok(())
         };
@@ -538,13 +644,28 @@ impl Store {
             "last_fingerprint_hash",
             "ALTER TABLE channel_accounts ADD COLUMN last_fingerprint_hash TEXT",
         )?;
+        if !existing_cols.iter().any(|c| c == "binding_revision") {
+            tx.execute(
+                "ALTER TABLE channel_accounts ADD COLUMN binding_revision INTEGER NOT NULL DEFAULT 0",
+                [],
+            )?;
+            tx.execute(
+                "UPDATE channel_accounts
+                 SET last_preflight_at = CASE WHEN last_preflight_status = 'fail' THEN last_preflight_at END,
+                     last_preflight_report_json = CASE WHEN last_preflight_status = 'fail' THEN last_preflight_report_json END,
+                     last_preflight_status = CASE WHEN last_preflight_status = 'fail' THEN 'fail' END,
+                     last_egress_ip = NULL, last_fingerprint_hash = NULL",
+                [],
+            )?;
+        }
 
-        conn.execute(
+        tx.execute(
             "CREATE UNIQUE INDEX IF NOT EXISTS idx_unique_external_profile
              ON channel_accounts(execution_backend, external_profile_id)
              WHERE external_profile_id IS NOT NULL AND status != 'archived'",
             [],
         )?;
+        tx.commit()?;
 
         // Seed bundled baseline adapter pack if none exist yet.
         let pack_count: i64 =
@@ -1010,7 +1131,8 @@ impl Store {
             "SELECT id, persona_id, platform, display_name, status, execution_backend,
                     external_profile_id, proxy_endpoint_id, is_dev_direct, quarantine_reason,
                     last_canary_at, last_canary_ok, last_canary_details, last_preflight_at,
-                    last_preflight_status, last_preflight_report_json, created_at, updated_at
+                    last_preflight_status, last_preflight_report_json, created_at, updated_at,
+                    binding_revision
              FROM channel_accounts ORDER BY created_at DESC",
         )?;
         let rows = stmt.query_map([], map_account_row)?;
@@ -1023,18 +1145,15 @@ impl Store {
 
     pub fn get_account(&self, id: &str) -> Result<ChannelAccount, CoreError> {
         let conn = self.conn.lock().expect("sqlite mutex poisoned");
-        conn.query_row(
-            "SELECT id, persona_id, platform, display_name, status, execution_backend,
-                    external_profile_id, proxy_endpoint_id, is_dev_direct, quarantine_reason,
-                    last_canary_at, last_canary_ok, last_canary_details, last_preflight_at,
-                    last_preflight_status, last_preflight_report_json, created_at, updated_at
-             FROM channel_accounts WHERE id = ?1",
-            params![id],
-            map_account_row,
-        )
-        .optional()?
-        .transpose()?
-        .ok_or_else(|| CoreError::NotFound(format!("channel account '{id}' not found")))
+        get_account_row(&conn, id)
+    }
+
+    pub(crate) fn get_account_for_binding(
+        &self,
+        expected: &ChannelAccount,
+    ) -> Result<ChannelAccount, CoreError> {
+        let conn = self.conn.lock().expect("sqlite mutex poisoned");
+        get_bound_account_row(&conn, &expected.id, expected.binding_revision)
     }
 
     pub fn create_account(
@@ -1049,14 +1168,8 @@ impl Store {
         }
 
         let backend = req.execution_backend;
-        let external_profile_id = req
-            .external_profile_id
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
-        let mut proxy_id = req
-            .proxy_endpoint_id
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
+        let external_profile_id = normalize_binding_id(req.external_profile_id);
+        let mut proxy_id = normalize_binding_id(req.proxy_endpoint_id);
         let is_dev_direct = req.is_dev_direct;
 
         validate_split_custody(backend, external_profile_id.as_deref(), &mut proxy_id, is_dev_direct)?;
@@ -1186,7 +1299,9 @@ impl Store {
         req: UpdateChannelAccountRequest,
         now: DateTime<Utc>,
     ) -> Result<ChannelAccount, CoreError> {
-        let existing = self.get_account(id)?;
+        let mut conn = self.conn.lock().expect("sqlite mutex poisoned");
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let existing = get_account_row(&tx, id)?;
         let display_name = match req.display_name {
             Some(name) => {
                 let trimmed = name.trim().to_string();
@@ -1203,53 +1318,22 @@ impl Store {
         let persona_id = req.persona_id.unwrap_or_else(|| existing.persona_id.clone());
         let backend = req.execution_backend.unwrap_or(existing.execution_backend);
 
-        let external_profile_provided = req.external_profile_id.is_some();
-        let mut external_profile_id = match req.external_profile_id {
-            Some(s) => {
-                let trimmed = s.trim().to_string();
-                if trimmed.is_empty() {
-                    None
-                } else {
-                    Some(trimmed)
-                }
+        let external_profile_id = match req.external_profile_id {
+            Some(value) => normalize_binding_id(value),
+            None if backend == existing.execution_backend && backend.is_external_antidetect() => {
+                existing.external_profile_id.clone()
             }
-            None => {
-                if backend == ExecutionBackend::BuiltinBrowser
-                    && existing.execution_backend != ExecutionBackend::BuiltinBrowser
-                {
-                    None
-                } else {
-                    existing.external_profile_id.clone()
-                }
-            }
+            None => None,
         };
 
         let mut proxy_id = match req.proxy_endpoint_id {
-            Some(s) => {
-                let trimmed = s.trim().to_string();
-                if trimmed.is_empty() {
-                    None
-                } else {
-                    Some(trimmed)
-                }
-            }
+            Some(value) => normalize_binding_id(value),
             None => existing.proxy_endpoint_id.clone(),
         };
 
-        let is_dev_direct = match req.is_dev_direct {
-            Some(flag) => flag,
-            None => {
-                if backend.is_external_antidetect() {
-                    false
-                } else {
-                    existing.is_dev_direct
-                }
-            }
-        };
-
-        if backend == ExecutionBackend::BuiltinBrowser && !external_profile_provided {
-            external_profile_id = None;
-        }
+        let is_dev_direct = req
+            .is_dev_direct
+            .unwrap_or(backend == ExecutionBackend::BuiltinBrowser && existing.is_dev_direct);
 
         validate_split_custody(
             backend,
@@ -1262,10 +1346,6 @@ impl Store {
             || external_profile_id != existing.external_profile_id
             || proxy_id != existing.proxy_endpoint_id
             || is_dev_direct != existing.is_dev_direct;
-
-        let now_str = now.to_rfc3339();
-        let mut conn = self.conn.lock().expect("sqlite mutex poisoned");
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
         let persona_exists: Option<String> = tx
             .query_row(
@@ -1342,34 +1422,26 @@ impl Store {
             }
         }
 
-        let update_res = if binding_changed {
-            tx.execute(
-                "UPDATE channel_accounts
-                 SET display_name = ?1, persona_id = ?2, execution_backend = ?3,
-                     external_profile_id = ?4, proxy_endpoint_id = ?5, is_dev_direct = ?6,
-                     last_preflight_at = NULL, last_preflight_status = NULL,
-                     last_preflight_report_json = NULL, last_egress_ip = NULL,
-                     last_fingerprint_hash = NULL, updated_at = ?7
-                 WHERE id = ?8",
-                params![
-                    display_name,
-                    persona_id,
-                    backend.as_str(),
-                    external_profile_id,
-                    proxy_id,
-                    is_dev_direct as i32,
-                    now_str,
-                    id,
-                ],
-            )
-        } else {
-            tx.execute(
-                "UPDATE channel_accounts
-                 SET display_name = ?1, persona_id = ?2, updated_at = ?3
-                 WHERE id = ?4",
-                params![display_name, persona_id, now_str, id],
-            )
-        };
+        let now_str = now.to_rfc3339();
+        if binding_changed {
+            invalidate_account_bindings(&tx, AccountBindingTarget::Account(id), &now_str)?;
+        }
+        let update_res = tx.execute(
+            "UPDATE channel_accounts
+             SET display_name = ?1, persona_id = ?2, execution_backend = ?3,
+                 external_profile_id = ?4, proxy_endpoint_id = ?5, is_dev_direct = ?6, updated_at = ?7
+             WHERE id = ?8",
+            params![
+                display_name,
+                persona_id,
+                backend.as_str(),
+                external_profile_id,
+                proxy_id,
+                is_dev_direct as i32,
+                now_str,
+                id,
+            ],
+        );
 
         match update_res {
             Ok(_) => {}
@@ -1384,61 +1456,57 @@ impl Store {
             Err(e) => return Err(CoreError::from(e)),
         }
 
+        let updated = get_account_row(&tx, id)?;
         tx.commit()?;
-        drop(conn);
-        self.get_account(id)
+        Ok(updated)
     }
 
     pub fn save_account_preflight(
         &self,
-        account_id: &str,
+        account: &ChannelAccount,
         report: &EnvironmentPreflightReport,
-    ) -> Result<ChannelAccount, CoreError> {
+    ) -> Result<(), CoreError> {
         let report_json = serde_json::to_string(report)?;
         let checked_at_str = report.checked_at.to_rfc3339();
         let history_id = Uuid::new_v4().to_string();
 
-        {
-            let mut conn = self.conn.lock().expect("sqlite mutex poisoned");
-            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            let affected = tx.execute(
-                "UPDATE channel_accounts
-                 SET last_preflight_at = ?1,
-                     last_preflight_status = ?2,
-                     last_preflight_report_json = ?3,
-                     last_egress_ip = ?4,
-                     last_fingerprint_hash = ?5,
-                     updated_at = ?1
-                 WHERE id = ?6",
-                params![
-                    checked_at_str,
-                    report.status.as_str(),
-                    report_json,
-                    report.observed_egress_ip,
-                    report.fingerprint_hash,
-                    account_id,
-                ],
-            )?;
-            if affected == 0 {
-                return Err(CoreError::NotFound(format!(
-                    "channel account '{account_id}' not found"
-                )));
-            }
-            tx.execute(
-                "INSERT INTO preflight_history (id, account_id, status, report_json, checked_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5)",
-                params![
-                    history_id,
-                    account_id,
-                    report.status.as_str(),
-                    report_json,
-                    checked_at_str,
-                ],
-            )?;
-            tx.commit()?;
+        let mut conn = self.conn.lock().expect("sqlite mutex poisoned");
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let affected = tx.execute(
+            "UPDATE channel_accounts
+             SET last_preflight_at = ?1,
+                 last_preflight_status = ?2,
+                 last_preflight_report_json = ?3,
+                 last_egress_ip = ?4,
+                 last_fingerprint_hash = ?5,
+                 updated_at = ?1
+             WHERE id = ?6 AND binding_revision = ?7",
+            params![
+                checked_at_str,
+                report.status.as_str(),
+                report_json,
+                report.observed_egress_ip,
+                report.fingerprint_hash,
+                account.id,
+                account.binding_revision,
+            ],
+        )?;
+        if affected == 0 {
+            return Err(account_binding_changed(&account.id));
         }
-
-        self.get_account(account_id)
+        tx.execute(
+            "INSERT INTO preflight_history (id, account_id, status, report_json, checked_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                history_id,
+                account.id,
+                report.status.as_str(),
+                report_json,
+                checked_at_str,
+            ],
+        )?;
+        tx.commit()?;
+        Ok(())
     }
 
     pub fn list_sibling_preflight_snapshots(
@@ -1477,58 +1545,81 @@ impl Store {
         Ok(out)
     }
 
-    pub fn get_account_storage_state(&self, account_id: &str) -> Result<Option<Value>, CoreError> {
+    pub fn get_account_storage_state(
+        &self,
+        account: &ChannelAccount,
+    ) -> Result<Option<Value>, CoreError> {
         let conn = self.conn.lock().expect("sqlite mutex poisoned");
-        let blob: Option<Option<Vec<u8>>> = conn
+        let blob: Option<Vec<u8>> = conn
             .query_row(
-                "SELECT storage_state_ciphertext FROM channel_accounts WHERE id = ?1",
-                params![account_id],
+                "SELECT storage_state_ciphertext FROM channel_accounts
+                 WHERE id = ?1 AND binding_revision = ?2",
+                params![account.id, account.binding_revision],
                 |row| row.get(0),
             )
-            .optional()?;
-        match blob {
-            None => Err(CoreError::NotFound(format!(
-                "channel account '{account_id}' not found"
-            ))),
-            Some(None) => Ok(None),
-            Some(Some(bytes)) => {
-                let vault = self.require_vault()?;
-                Ok(Some(vault.decrypt_json(&bytes)?))
-            }
-        }
+            .optional()?
+            .ok_or_else(|| account_binding_changed(&account.id))?;
+        drop(conn);
+        blob.map(|bytes| self.require_vault()?.decrypt_json(&bytes))
+            .transpose()
     }
 
     pub fn save_account_storage_state(
         &self,
-        account_id: &str,
+        account: &ChannelAccount,
+        storage_state: &Value,
+        now: DateTime<Utc>,
+    ) -> Result<(), CoreError> {
+        let conn = self.conn.lock().expect("sqlite mutex poisoned");
+        self.save_account_storage_state_on(&conn, account, storage_state, now)
+    }
+
+    fn save_account_storage_state_on(
+        &self,
+        conn: &Connection,
+        account: &ChannelAccount,
         storage_state: &Value,
         now: DateTime<Utc>,
     ) -> Result<(), CoreError> {
         let vault = self.require_vault()?;
         let ciphertext = vault.encrypt_json(storage_state)?;
-        let conn = self.conn.lock().expect("sqlite mutex poisoned");
         let affected = conn.execute(
-            "UPDATE channel_accounts SET storage_state_ciphertext = ?1, updated_at = ?2 WHERE id = ?3",
-            params![ciphertext, now.to_rfc3339(), account_id],
+            "UPDATE channel_accounts SET storage_state_ciphertext = ?1, updated_at = ?2
+             WHERE id = ?3 AND binding_revision = ?4",
+            params![ciphertext, now.to_rfc3339(), account.id, account.binding_revision],
         )?;
         if affected == 0 {
-            return Err(CoreError::NotFound(format!(
-                "channel account '{account_id}' not found"
-            )));
+            return Err(account_binding_changed(&account.id));
         }
         Ok(())
     }
 
     pub fn transition_account_status(
         &self,
-        account_id: &str,
+        account: &ChannelAccount,
         next: ChannelAccountStatus,
         quarantine_reason: Option<String>,
         now: DateTime<Utc>,
     ) -> Result<ChannelAccount, CoreError> {
-        let account = self.get_account(account_id)?;
-        let validated = account.status.transition_to(next)?;
-        let conn = self.conn.lock().expect("sqlite mutex poisoned");
+        let mut conn = self.conn.lock().expect("sqlite mutex poisoned");
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let updated = Self::transition_account_status_on(&tx, account, next, quarantine_reason, now)?;
+        tx.commit()?;
+        Ok(updated)
+    }
+
+    fn transition_account_status_on(
+        conn: &Connection,
+        account: &ChannelAccount,
+        next: ChannelAccountStatus,
+        quarantine_reason: Option<String>,
+        now: DateTime<Utc>,
+    ) -> Result<ChannelAccount, CoreError> {
+        let current = get_account_row(conn, &account.id)?;
+        if current.binding_revision != account.binding_revision {
+            return Err(account_binding_changed(&account.id));
+        }
+        let validated = current.status.transition_to(next)?;
         conn.execute(
             "UPDATE channel_accounts SET status = ?1, quarantine_reason = ?2, updated_at = ?3
              WHERE id = ?4",
@@ -1536,35 +1627,40 @@ impl Store {
                 validated.as_str(),
                 quarantine_reason,
                 now.to_rfc3339(),
-                account_id,
+                account.id,
             ],
         )?;
-        drop(conn);
-        self.get_account(account_id)
+        get_account_row(conn, &account.id)
     }
 
     pub fn record_canary_result(
         &self,
-        account_id: &str,
+        account: &ChannelAccount,
         ok: bool,
         details: &str,
         now: DateTime<Utc>,
     ) -> Result<ChannelAccount, CoreError> {
-        let conn = self.conn.lock().expect("sqlite mutex poisoned");
-        conn.execute(
+        let mut conn = self.conn.lock().expect("sqlite mutex poisoned");
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let affected = tx.execute(
             "UPDATE channel_accounts
              SET last_canary_at = ?1, last_canary_ok = ?2, last_canary_details = ?3, updated_at = ?4
-             WHERE id = ?5",
+             WHERE id = ?5 AND binding_revision = ?6",
             params![
                 now.to_rfc3339(),
                 ok as i32,
                 details,
                 now.to_rfc3339(),
-                account_id,
+                account.id,
+                account.binding_revision,
             ],
         )?;
-        drop(conn);
-        self.get_account(account_id)
+        if affected == 0 {
+            return Err(account_binding_changed(&account.id));
+        }
+        let updated = get_account_row(&tx, &account.id)?;
+        tx.commit()?;
+        Ok(updated)
     }
 
     pub fn list_active_accounts_due_for_canary(
@@ -1576,7 +1672,8 @@ impl Store {
             "SELECT id, persona_id, platform, display_name, status, execution_backend,
                     external_profile_id, proxy_endpoint_id, is_dev_direct, quarantine_reason,
                     last_canary_at, last_canary_ok, last_canary_details, last_preflight_at,
-                    last_preflight_status, last_preflight_report_json, created_at, updated_at
+                    last_preflight_status, last_preflight_report_json, created_at, updated_at,
+                    binding_revision
              FROM channel_accounts
              WHERE status = 'active' AND (last_canary_at IS NULL OR last_canary_at <= ?1)
              ORDER BY COALESCE(last_canary_at, '') ASC",
@@ -1594,29 +1691,20 @@ impl Store {
     pub fn load_app_settings(
         &self,
     ) -> Result<(StoredAppSettings, StoredAppSettingsSecrets), CoreError> {
-        let conn = self.conn.lock().expect("sqlite mutex poisoned");
-        let row: Option<(String, Option<Vec<u8>>)> = conn
-            .query_row(
-                "SELECT settings_json, api_keys_ciphertext FROM app_settings WHERE id = 1",
-                [],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .optional()?;
-        drop(conn);
+        let (settings, ciphertext) = {
+            let conn = self.conn.lock().expect("sqlite mutex poisoned");
+            read_app_settings(&conn)?
+        };
+        Ok((settings, self.decrypt_settings_secrets(ciphertext)?))
+    }
 
-        match row {
-            None => Ok((StoredAppSettings::default(), StoredAppSettingsSecrets::default())),
-            Some((settings_json, cipher_opt)) => {
-                let settings: StoredAppSettings = serde_json::from_str(&settings_json)?;
-                let secrets = match cipher_opt {
-                    Some(blob) => {
-                        let vault = self.require_vault()?;
-                        vault.decrypt_json::<StoredAppSettingsSecrets>(&blob)?
-                    }
-                    None => StoredAppSettingsSecrets::default(),
-                };
-                Ok((settings, secrets))
-            }
+    fn decrypt_settings_secrets(
+        &self,
+        ciphertext: Option<Vec<u8>>,
+    ) -> Result<StoredAppSettingsSecrets, CoreError> {
+        match ciphertext {
+            Some(blob) => self.require_vault()?.decrypt_json(&blob),
+            None => Ok(StoredAppSettingsSecrets::default()),
         }
     }
 
@@ -1626,6 +1714,63 @@ impl Store {
         secrets: &StoredAppSettingsSecrets,
         now: DateTime<Utc>,
     ) -> Result<(), CoreError> {
+        let mut conn = self.conn.lock().expect("sqlite mutex poisoned");
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let (previous, _) = read_app_settings(&tx)?;
+        self.write_app_settings(&tx, &previous, settings, secrets, now)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub(crate) fn update_app_settings(
+        &self,
+        now: DateTime<Utc>,
+        apply: impl FnOnce(&mut StoredAppSettings, &mut StoredAppSettingsSecrets),
+    ) -> Result<StoredAppSettings, CoreError> {
+        let mut conn = self.conn.lock().expect("sqlite mutex poisoned");
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let (previous, ciphertext) = read_app_settings(&tx)?;
+        let mut settings = previous.clone();
+        let mut secrets = self.decrypt_settings_secrets(ciphertext)?;
+        apply(&mut settings, &mut secrets);
+        self.write_app_settings(&tx, &previous, &settings, &secrets, now)?;
+        tx.commit()?;
+        Ok(settings)
+    }
+
+    fn write_app_settings(
+        &self,
+        tx: &rusqlite::Transaction<'_>,
+        previous: &StoredAppSettings,
+        settings: &StoredAppSettings,
+        secrets: &StoredAppSettingsSecrets,
+        now: DateTime<Utc>,
+    ) -> Result<(), CoreError> {
+        let now_str = now.to_rfc3339();
+        for (backend, old_url, new_url, default_url) in [
+            (
+                ExecutionBackend::Adspower,
+                &previous.adspower_api_url,
+                &settings.adspower_api_url,
+                DEFAULT_ADSPOWER_API_URL,
+            ),
+            (
+                ExecutionBackend::Bitbrowser,
+                &previous.bitbrowser_api_url,
+                &settings.bitbrowser_api_url,
+                DEFAULT_BITBROWSER_API_URL,
+            ),
+        ] {
+            if browser_manager_identity(old_url, default_url)
+                != browser_manager_identity(new_url, default_url)
+            {
+                invalidate_account_bindings(
+                    tx,
+                    AccountBindingTarget::Backend(backend),
+                    &now_str,
+                )?;
+            }
+        }
         let settings_json = serde_json::to_string(settings)?;
         let has_any_secret = secrets.simple_api_key.is_some()
             || secrets.canonical_api_key.is_some()
@@ -1639,8 +1784,6 @@ impl Store {
             None
         };
 
-        let mut conn = self.conn.lock().expect("sqlite mutex poisoned");
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute(
             "INSERT INTO app_settings (id, settings_json, api_keys_ciphertext, updated_at)
              VALUES (1, ?1, ?2, ?3)
@@ -1648,9 +1791,8 @@ impl Store {
                settings_json = excluded.settings_json,
                api_keys_ciphertext = excluded.api_keys_ciphertext,
                updated_at = excluded.updated_at",
-            params![settings_json, ciphertext, now.to_rfc3339()],
+            params![settings_json, ciphertext, now_str],
         )?;
-        tx.commit()?;
         Ok(())
     }
 
@@ -2088,7 +2230,7 @@ impl Store {
         retry_count: u32,
         compliance_report: Option<&ComplianceGateReport>,
         deduplication_report: Option<&DeduplicationGateReport>,
-        embedding: Option<&[f32]>,
+        embedding: Option<&TextEmbedding>,
         now: DateTime<Utc>,
     ) -> Result<AccountVariant, CoreError> {
         let now_str = now.to_rfc3339();
@@ -2097,8 +2239,8 @@ impl Store {
             "INSERT INTO account_variants
              (id, brief_id, account_id, status, title, body, hashtags_json, template_id,
               cards_json, ai_disclosure_enabled, retry_count, compliance_report_json,
-              deduplication_report_json, embedding_json, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
+              deduplication_report_json, embedding_json, embedding_space_json, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
              ON CONFLICT(id) DO UPDATE SET
                status = excluded.status,
                title = excluded.title,
@@ -2111,6 +2253,7 @@ impl Store {
                compliance_report_json = excluded.compliance_report_json,
                deduplication_report_json = excluded.deduplication_report_json,
                embedding_json = excluded.embedding_json,
+               embedding_space_json = excluded.embedding_space_json,
                updated_at = excluded.updated_at",
             params![
                 variant_id,
@@ -2126,7 +2269,12 @@ impl Store {
                 retry_count,
                 compliance_report.map(serde_json::to_string).transpose()?,
                 deduplication_report.map(serde_json::to_string).transpose()?,
-                embedding.map(serde_json::to_string).transpose()?,
+                embedding
+                    .map(|embedding| serde_json::to_string(&embedding.vector))
+                    .transpose()?,
+                embedding
+                    .map(|embedding| serde_json::to_string(&embedding.space))
+                    .transpose()?,
                 now_str,
                 now_str,
             ],
@@ -2304,26 +2452,21 @@ impl Store {
         brief_id: &str,
         exclude_variant_id: &str,
     ) -> Result<Vec<DedupReference>, CoreError> {
-        let variants = self.list_variants_for_brief(brief_id)?;
-        let mut refs = Vec::new();
-        for v in variants {
-            if v.id == exclude_variant_id {
-                continue;
-            }
-            if let Some(embedding) = v.embedding {
-                let phashes = v
-                    .rendition
-                    .map(|r| r.image_phashes)
-                    .unwrap_or_default();
-                refs.push(DedupReference {
-                    target_id: v.id,
-                    scope: "sibling".to_string(),
-                    embedding,
-                    phashes,
-                });
-            }
-        }
-        Ok(refs)
+        let conn = self.conn.lock().expect("sqlite mutex poisoned");
+        let mut stmt = conn.prepare(
+            "SELECT v.id, v.title, v.body, v.hashtags_json, v.cards_json,
+                    v.embedding_json, v.embedding_space_json,
+                    (SELECT image_phashes_json FROM platform_renditions
+                     WHERE variant_id = v.id ORDER BY version DESC LIMIT 1)
+             FROM account_variants v
+             WHERE v.brief_id = ?1 AND v.id != ?2
+               AND (v.embedding_json IS NOT NULL OR v.status IN ('human_review_pending', 'approved', 'rejected'))
+             ORDER BY v.created_at ASC",
+        )?;
+        let rows = stmt.query_map(params![brief_id, exclude_variant_id], |row| {
+            map_dedup_reference(row, "sibling")
+        })?;
+        rows.map(|row| row?).collect()
     }
 
     pub fn list_account_history_dedup_refs(
@@ -2334,41 +2477,22 @@ impl Store {
     ) -> Result<Vec<DedupReference>, CoreError> {
         let conn = self.conn.lock().expect("sqlite mutex poisoned");
         let mut stmt = conn.prepare(
-            "SELECT d.id, d.variant_id, v.embedding_json, r.image_phashes_json
+            "SELECT d.id, v.title, v.body, v.hashtags_json, v.cards_json,
+                    v.embedding_json, v.embedding_space_json, r.image_phashes_json
              FROM draft_deliveries d
              JOIN account_variants v ON v.id = d.variant_id
              JOIN platform_renditions r ON r.id = d.rendition_id
              WHERE d.account_id = ?1
                AND d.status = 'delivered'
                AND d.delivered_at IS NOT NULL
-               AND d.delivered_at >= ?2",
+               AND d.delivered_at >= ?2
+               AND (?3 IS NULL OR v.id != ?3)",
         )?;
-        let rows = stmt.query_map(params![account_id, since.to_rfc3339()], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, Option<String>>(2)?,
-                row.get::<_, String>(3)?,
-            ))
-        })?;
-        let mut refs = Vec::new();
-        for row in rows {
-            let (delivery_id, variant_id, emb_json, phashes_json) = row?;
-            if exclude_variant_id == Some(variant_id.as_str()) {
-                continue;
-            }
-            if let Some(emb_str) = emb_json {
-                let embedding: Vec<f32> = serde_json::from_str(&emb_str)?;
-                let phashes: Vec<u64> = serde_json::from_str(&phashes_json)?;
-                refs.push(DedupReference {
-                    target_id: delivery_id,
-                    scope: "history".to_string(),
-                    embedding,
-                    phashes,
-                });
-            }
-        }
-        Ok(refs)
+        let rows = stmt.query_map(
+            params![account_id, since.to_rfc3339(), exclude_variant_id],
+            |row| map_dedup_reference(row, "history"),
+        )?;
+        rows.map(|row| row?).collect()
     }
 
     // --- Draft Deliveries & Transactional Leases (ADR-0001 / ADR-0003 / Spike 2) ---
@@ -2419,20 +2543,7 @@ impl Store {
 
     pub fn get_delivery(&self, id: &str) -> Result<DraftDelivery, CoreError> {
         let conn = self.conn.lock().expect("sqlite mutex poisoned");
-        conn.query_row(
-            "SELECT d.id, d.account_id, ca.display_name, d.variant_id, d.rendition_id,
-                    d.idempotency_key, d.status, d.remote_draft_id, d.attempt_count,
-                    d.reconcile_attempts, d.last_error, d.scheduled_at, d.delivered_at,
-                    d.created_at, d.updated_at
-             FROM draft_deliveries d
-             LEFT JOIN channel_accounts ca ON ca.id = d.account_id
-             WHERE d.id = ?1",
-            params![id],
-            map_delivery_row,
-        )
-        .optional()?
-        .transpose()?
-        .ok_or_else(|| CoreError::NotFound(format!("draft delivery '{id}' not found")))
+        get_delivery_row(&conn, id)
     }
 
     pub fn list_deliveries(&self) -> Result<Vec<DraftDelivery>, CoreError> {
@@ -2582,10 +2693,33 @@ impl Store {
         max_global_concurrency: usize,
         per_account_hourly_cap: usize,
     ) -> Result<Vec<LeasedDelivery>, CoreError> {
+        self.acquire_due_delivery_leases_with_clock(
+            || now,
+            lease_owner,
+            lease_duration_secs,
+            max_global_concurrency,
+            per_account_hourly_cap,
+        )
+    }
+
+    pub(crate) fn acquire_due_delivery_leases_with_clock(
+        &self,
+        now: impl FnOnce() -> DateTime<Utc>,
+        lease_owner: &str,
+        lease_duration_secs: i64,
+        max_global_concurrency: usize,
+        per_account_hourly_cap: usize,
+    ) -> Result<Vec<LeasedDelivery>, CoreError> {
         let mut conn = self.conn.lock().expect("sqlite mutex poisoned");
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let now = now();
         let now_str = now.to_rfc3339();
-        let lease_expires = (now + Duration::seconds(lease_duration_secs)).to_rfc3339();
+        let lease_expires_at = Duration::try_seconds(lease_duration_secs)
+            .and_then(|duration| now.checked_add_signed(duration))
+            .ok_or_else(|| {
+                CoreError::Config("LEASE_DURATION_SECS is outside the datetime range".to_string())
+            })?;
+        let lease_expires = lease_expires_at.to_rfc3339();
         let one_hour_ago = (now - Duration::hours(1)).to_rfc3339();
 
         let active_global: i64 = tx.query_row(
@@ -2601,26 +2735,48 @@ impl Store {
             return Ok(Vec::new());
         }
 
-        let candidates: Vec<(String, String)> = {
+        let candidates: Vec<(String, String, String, bool)> = {
             let mut stmt = tx.prepare(
-                "SELECT d.id, d.account_id
+                "SELECT d.id, d.account_id, d.idempotency_key, ca.last_preflight_status IS 'fail'
                  FROM draft_deliveries d
                  JOIN channel_accounts ca ON ca.id = d.account_id
                  WHERE d.status = 'scheduled'
                    AND ca.status = 'active'
                    AND d.scheduled_at <= ?1
+                   AND (ca.last_preflight_status IS NOT 'fail' OR d.last_error IS NOT ?2)
                  ORDER BY d.scheduled_at ASC, d.created_at ASC",
             )?;
             let rows = stmt
-                .query_map(params![now_str], |r| {
-                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                .query_map(params![now_str, DELIVERY_PREFLIGHT_FAILED], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
                 })?
                 .collect::<Result<Vec<_>, _>>()?;
             rows
         };
 
         let mut acquired: Vec<(String, String)> = Vec::new();
-        for (delivery_id, account_id) in candidates {
+        for (delivery_id, account_id, idempotency_key, preflight_failed) in candidates {
+            if preflight_failed {
+                tx.execute(
+                    "UPDATE draft_deliveries SET last_error = ?1, updated_at = ?2 WHERE id = ?3",
+                    params![DELIVERY_PREFLIGHT_FAILED, now_str, delivery_id],
+                )?;
+                Self::insert_audit_event(
+                    &tx,
+                    &AuditEvent {
+                        id: Uuid::new_v4().to_string(),
+                        event_type: "delivery_blocked_by_preflight".to_string(),
+                        entity_type: "draft_delivery".to_string(),
+                        entity_id: delivery_id,
+                        account_id: Some(account_id),
+                        severity: "error".to_string(),
+                        message: DELIVERY_PREFLIGHT_FAILED.to_string(),
+                        payload: json!({ "idempotency_key": idempotency_key }),
+                        created_at: now,
+                    },
+                )?;
+                continue;
+            }
             if acquired.len() >= remaining_slots {
                 break;
             }
@@ -2669,9 +2825,80 @@ impl Store {
             out.push(LeasedDelivery {
                 delivery: self.get_delivery(&id)?,
                 lease_token,
+                lease_expires_at,
             });
         }
         Ok(out)
+    }
+
+    pub(crate) fn ensure_delivery_reconciliation_current(
+        &self,
+        delivery: &DraftDelivery,
+        account: &ChannelAccount,
+    ) -> Result<(), CoreError> {
+        let conn = self.conn.lock().expect("sqlite mutex poisoned");
+        require_current_reconciliation(&conn, delivery, account)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn transition_delivery_for_reconciliation(
+        &self,
+        reconciliation: DeliveryReconciliation<'_>,
+        next: DraftDeliveryStatus,
+        remote_draft_id: Option<String>,
+        increment_reconcile: bool,
+        last_error: Option<String>,
+        new_scheduled_at: Option<DateTime<Utc>>,
+        now: DateTime<Utc>,
+    ) -> Result<DraftDelivery, CoreError> {
+        self.transition_delivery_guarded(
+            &reconciliation.delivery.id,
+            next,
+            remote_draft_id,
+            false,
+            increment_reconcile,
+            last_error,
+            new_scheduled_at,
+            true,
+            DeliveryTransitionGuard::Reconciliation(reconciliation),
+            || Ok(now),
+        )
+    }
+
+    pub(crate) fn quarantine_account_for_reconciliation(
+        &self,
+        reconciliation: DeliveryReconciliation<'_>,
+        reason: String,
+        now: DateTime<Utc>,
+    ) -> Result<DraftDelivery, CoreError> {
+        let mut conn = self.conn.lock().expect("sqlite mutex poisoned");
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        require_current_reconciliation(&tx, reconciliation.delivery, reconciliation.account)?;
+        Self::transition_account_status_on(
+            &tx,
+            reconciliation.account,
+            ChannelAccountStatus::Quarantined,
+            Some(reason),
+            now,
+        )?;
+        self.save_reconciliation_storage_state(&tx, reconciliation, now)?;
+        let delivery = get_delivery_row(&tx, &reconciliation.delivery.id)?;
+        tx.commit()?;
+        Ok(delivery)
+    }
+
+    fn save_reconciliation_storage_state(
+        &self,
+        conn: &Connection,
+        reconciliation: DeliveryReconciliation<'_>,
+        now: DateTime<Utc>,
+    ) -> Result<(), CoreError> {
+        if reconciliation.account.execution_backend == ExecutionBackend::BuiltinBrowser {
+            if let Some(state) = reconciliation.updated_storage_state {
+                self.save_account_storage_state_on(conn, reconciliation.account, state, now)?;
+            }
+        }
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2715,8 +2942,87 @@ impl Store {
         expected_lease_owner: Option<&str>,
         now: DateTime<Utc>,
     ) -> Result<DraftDelivery, CoreError> {
+        self.transition_delivery_guarded(
+            delivery_id,
+            next,
+            remote_draft_id,
+            increment_attempt,
+            increment_reconcile,
+            last_error,
+            new_scheduled_at,
+            clear_lease,
+            expected_lease_owner
+                .map_or(DeliveryTransitionGuard::Unfenced, DeliveryTransitionGuard::Lease),
+            || Ok(now),
+        )
+    }
+
+    pub(crate) fn transition_delivery_to_submitting(
+        &self,
+        lease: &LeasedDelivery,
+        binding_revision: i64,
+        preflight_validity: Option<Duration>,
+        now: impl FnOnce() -> Result<DateTime<Utc>, CoreError>,
+    ) -> Result<DraftDelivery, CoreError> {
+        self.transition_delivery_guarded(
+            &lease.delivery.id,
+            DraftDeliveryStatus::Submitting,
+            None,
+            true,
+            false,
+            None,
+            None,
+            false,
+            DeliveryTransitionGuard::Submit {
+                lease,
+                binding_revision,
+                preflight_validity,
+            },
+            now,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn transition_delivery_guarded(
+        &self,
+        delivery_id: &str,
+        next: DraftDeliveryStatus,
+        remote_draft_id: Option<String>,
+        increment_attempt: bool,
+        increment_reconcile: bool,
+        last_error: Option<String>,
+        new_scheduled_at: Option<DateTime<Utc>>,
+        clear_lease: bool,
+        guard: DeliveryTransitionGuard<'_>,
+        now: impl FnOnce() -> Result<DateTime<Utc>, CoreError>,
+    ) -> Result<DraftDelivery, CoreError> {
         let mut conn = self.conn.lock().expect("sqlite mutex poisoned");
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let now = now()?;
+        let expected_lease_owner = match guard {
+            DeliveryTransitionGuard::Unfenced => None,
+            DeliveryTransitionGuard::Lease(owner) => Some(owner),
+            DeliveryTransitionGuard::Submit {
+                lease,
+                binding_revision,
+                preflight_validity,
+            } => {
+                let account =
+                    get_bound_account_row(&tx, &lease.delivery.account_id, binding_revision)?;
+                if account.status != ChannelAccountStatus::Active {
+                    return Err(CoreError::Conflict(format!(
+                        "账号「{}」未处于活跃状态，已暂停草稿交付",
+                        account.display_name
+                    )));
+                }
+                require_ready_preflight(&account, now, preflight_validity)?;
+                Some(lease.lease_token.as_str())
+            }
+            DeliveryTransitionGuard::Reconciliation(reconciliation) => {
+                require_current_reconciliation(&tx, reconciliation.delivery, reconciliation.account)?;
+                None
+            }
+        };
 
         let row = tx
             .query_row(
@@ -2871,9 +3177,12 @@ impl Store {
             )));
         }
 
+        if let DeliveryTransitionGuard::Reconciliation(reconciliation) = guard {
+            self.save_reconciliation_storage_state(&tx, reconciliation, now)?;
+        }
+        let updated = get_delivery_row(&tx, delivery_id)?;
         tx.commit()?;
-        drop(conn);
-        self.get_delivery(delivery_id)
+        Ok(updated)
     }
 
     // --- Audit Events ---
@@ -2902,6 +3211,11 @@ impl Store {
             created_at: now,
         };
         let conn = self.conn.lock().expect("sqlite mutex poisoned");
+        Self::insert_audit_event(&conn, &event)?;
+        Ok(event)
+    }
+
+    fn insert_audit_event(conn: &Connection, event: &AuditEvent) -> Result<(), CoreError> {
         conn.execute(
             "INSERT INTO audit_events
              (id, event_type, entity_type, entity_id, account_id, severity, message,
@@ -2919,7 +3233,7 @@ impl Store {
                 event.created_at.to_rfc3339(),
             ],
         )?;
-        Ok(event)
+        Ok(())
     }
 
     pub fn list_audit_events(&self) -> Result<Vec<AuditEvent>, CoreError> {
@@ -2991,6 +3305,86 @@ fn map_persona_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Result<Persona, 
             updated_at: parse_dt(&updated_at)?,
         })
     })())
+}
+
+enum AccountBindingTarget<'a> {
+    Account(&'a str),
+    Backend(ExecutionBackend),
+}
+
+fn invalidate_account_bindings(
+    tx: &rusqlite::Transaction<'_>,
+    target: AccountBindingTarget<'_>,
+    now: &str,
+) -> Result<(), CoreError> {
+    let (column, value) = match target {
+        AccountBindingTarget::Account(id) => ("id", id),
+        AccountBindingTarget::Backend(backend) => ("execution_backend", backend.as_str()),
+    };
+    let unresolved: Option<(String, String, String)> = tx
+        .query_row(
+            &format!(
+                "SELECT a.display_name, d.id, d.status FROM draft_deliveries d
+                 JOIN channel_accounts a ON a.id = d.account_id
+                 WHERE a.{column} = ?1 AND d.status IN
+                     ('leased', 'uploading', 'submitting', 'ambiguous', 'needs_manual_reconciliation')
+                 LIMIT 1"
+            ),
+            [value],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()?;
+    if let Some((display_name, delivery_id, status)) = unresolved {
+        return Err(CoreError::Conflict(format!(
+            "账号「{display_name}」的草稿投递 {delivery_id} 正处于 {status}，请先完成投递或对账，再修改执行环境绑定"
+        )));
+    }
+    tx.execute(
+        &format!(
+            "UPDATE channel_accounts
+             SET binding_revision = binding_revision + 1,
+                 status = CASE WHEN status = 'active' THEN 'pending_auth' ELSE status END,
+                 storage_state_ciphertext = NULL, last_canary_at = NULL,
+                 last_canary_ok = NULL, last_canary_details = NULL,
+                 last_preflight_at = NULL, last_preflight_status = NULL,
+                 last_preflight_report_json = NULL, last_egress_ip = NULL,
+                 last_fingerprint_hash = NULL, updated_at = ?1
+             WHERE {column} = ?2"
+        ),
+        params![now, value],
+    )?;
+    Ok(())
+}
+
+fn read_app_settings(
+    conn: &Connection,
+) -> Result<(StoredAppSettings, Option<Vec<u8>>), CoreError> {
+    let row: Option<(String, Option<Vec<u8>>)> = conn
+        .query_row(
+            "SELECT settings_json, api_keys_ciphertext FROM app_settings WHERE id = 1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    match row {
+        Some((json, ciphertext)) => Ok((serde_json::from_str(&json)?, ciphertext)),
+        None => Ok((StoredAppSettings::default(), None)),
+    }
+}
+
+fn browser_manager_identity(value: &str, default_url: &str) -> String {
+    let value = if value.is_empty() { default_url } else { value };
+    let value = value.trim().trim_end_matches('/');
+    match reqwest::Url::parse(value) {
+        Ok(url) => url.as_str().trim_end_matches('/').to_owned(),
+        Err(_) => value.to_owned(),
+    }
+}
+
+fn normalize_binding_id(value: Option<String>) -> Option<String> {
+    value
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
 }
 
 fn validate_split_custody(
@@ -3103,6 +3497,38 @@ fn perform_rollback_tx(
     Ok(())
 }
 
+fn account_binding_changed(id: &str) -> CoreError {
+    CoreError::Conflict(format!("账号「{id}」的执行环境绑定已变更，请刷新后重试"))
+}
+
+fn get_bound_account_row(
+    conn: &Connection,
+    id: &str,
+    binding_revision: i64,
+) -> Result<ChannelAccount, CoreError> {
+    let current = get_account_row(conn, id)?;
+    if current.binding_revision != binding_revision {
+        return Err(account_binding_changed(id));
+    }
+    Ok(current)
+}
+
+fn get_account_row(conn: &Connection, id: &str) -> Result<ChannelAccount, CoreError> {
+    conn.query_row(
+        "SELECT id, persona_id, platform, display_name, status, execution_backend,
+                external_profile_id, proxy_endpoint_id, is_dev_direct, quarantine_reason,
+                last_canary_at, last_canary_ok, last_canary_details, last_preflight_at,
+                last_preflight_status, last_preflight_report_json, created_at, updated_at,
+                binding_revision
+         FROM channel_accounts WHERE id = ?1",
+        params![id],
+        map_account_row,
+    )
+    .optional()?
+    .transpose()?
+    .ok_or_else(|| CoreError::NotFound(format!("channel account '{id}' not found")))
+}
+
 fn map_account_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Result<ChannelAccount, CoreError>> {
     let id: String = row.get(0)?;
     let persona_id: String = row.get(1)?;
@@ -3122,6 +3548,7 @@ fn map_account_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Result<ChannelAc
     let last_preflight_report_json: Option<String> = row.get(15)?;
     let created_at: String = row.get(16)?;
     let updated_at: String = row.get(17)?;
+    let binding_revision: i64 = row.get(18)?;
 
     Ok((|| {
         Ok(ChannelAccount {
@@ -3134,6 +3561,7 @@ fn map_account_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Result<ChannelAc
             external_profile_id,
             proxy_endpoint_id,
             is_dev_direct: is_dev_direct != 0,
+            binding_revision,
             quarantine_reason,
             last_canary_at: last_canary_at.as_deref().map(parse_dt).transpose()?,
             last_canary_ok: last_canary_ok.map(|v| v != 0),
@@ -3243,6 +3671,44 @@ fn map_variant_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Result<AccountVa
     })())
 }
 
+fn map_dedup_reference(
+    row: &rusqlite::Row<'_>,
+    scope: &str,
+) -> rusqlite::Result<Result<DedupReference, CoreError>> {
+    let target_id: String = row.get(0)?;
+    let title: String = row.get(1)?;
+    let body: String = row.get(2)?;
+    let hashtags_json: String = row.get(3)?;
+    let cards_json: String = row.get(4)?;
+    let embedding_json: Option<String> = row.get(5)?;
+    let embedding_space_json: Option<String> = row.get(6)?;
+    let phashes_json: Option<String> = row.get(7)?;
+
+    Ok((|| {
+        let hashtags: Vec<String> = serde_json::from_str(&hashtags_json)?;
+        let cards: Vec<CardSpec> = serde_json::from_str(&cards_json)?;
+        let embedding = match (embedding_json, embedding_space_json) {
+            (Some(vector), Some(space)) => Some(TextEmbedding {
+                space: serde_json::from_str(&space)?,
+                vector: serde_json::from_str(&vector)?,
+            }),
+            _ => None,
+        };
+        let phashes = phashes_json
+            .as_deref()
+            .map(serde_json::from_str)
+            .transpose()?
+            .unwrap_or_default();
+        Ok(DedupReference {
+            target_id,
+            scope: scope.to_string(),
+            text: variant_text_for_embedding(&title, &body, &hashtags, &cards),
+            embedding,
+            phashes,
+        })
+    })())
+}
+
 fn map_rendition_row(
     row: &rusqlite::Row<'_>,
 ) -> rusqlite::Result<Result<PlatformRendition, CoreError>> {
@@ -3286,6 +3752,55 @@ fn map_rendition_row(
             created_at: parse_dt(&created_at)?,
         })
     })())
+}
+
+fn get_delivery_row(conn: &Connection, id: &str) -> Result<DraftDelivery, CoreError> {
+    conn.query_row(
+        "SELECT d.id, d.account_id, ca.display_name, d.variant_id, d.rendition_id,
+                d.idempotency_key, d.status, d.remote_draft_id, d.attempt_count,
+                d.reconcile_attempts, d.last_error, d.scheduled_at, d.delivered_at,
+                d.created_at, d.updated_at
+         FROM draft_deliveries d
+         LEFT JOIN channel_accounts ca ON ca.id = d.account_id
+         WHERE d.id = ?1",
+        params![id],
+        map_delivery_row,
+    )
+    .optional()?
+    .transpose()?
+    .ok_or_else(|| CoreError::NotFound(format!("draft delivery '{id}' not found")))
+}
+
+fn require_current_reconciliation(
+    conn: &Connection,
+    delivery: &DraftDelivery,
+    account: &ChannelAccount,
+) -> Result<(), CoreError> {
+    let still_current: bool = conn.query_row(
+        "SELECT EXISTS (
+            SELECT 1 FROM draft_deliveries d
+            JOIN channel_accounts ca ON ca.id = d.account_id
+            WHERE d.id = ?1 AND d.account_id = ?2 AND d.status = ?3
+              AND d.attempt_count = ?4 AND d.reconcile_attempts = ?5
+              AND d.lease_owner IS NULL AND ca.binding_revision = ?6
+        )",
+        params![
+            delivery.id,
+            account.id,
+            delivery.status.as_str(),
+            delivery.attempt_count,
+            delivery.reconcile_attempts,
+            account.binding_revision,
+        ],
+        |row| row.get(0),
+    )?;
+    if !still_current {
+        return Err(CoreError::Conflict(format!(
+            "draft delivery '{}' changed during reconciliation",
+            delivery.id
+        )));
+    }
+    Ok(())
 }
 
 fn map_delivery_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Result<DraftDelivery, CoreError>> {

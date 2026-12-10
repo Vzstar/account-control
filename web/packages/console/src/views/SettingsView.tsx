@@ -408,7 +408,7 @@ export function SettingsView({
 
               <div className="field">
                 <label htmlFor="ai-simple-key">
-                  <span>API Key（留空则保持当前已保存密钥不变）</span>
+                  <span>API Key（换地址后不会沿用原密钥）</span>
                   {settings?.simple_has_api_key ? (
                     <Badge tone="emerald">
                       <KeyRound size={11} />
@@ -425,7 +425,7 @@ export function SettingsView({
                   className="input mono"
                   placeholder={
                     settings?.simple_has_api_key
-                      ? '输入新密钥以替换，留空则保留原密钥...'
+                      ? '使用原地址时，留空可沿用已保存的密钥'
                       : '请输入 sk-...'
                   }
                   value={simpleApiKey}
@@ -523,7 +523,7 @@ export function SettingsView({
 
                 <div className="field">
                   <label htmlFor={`role-key-${role.id}`}>
-                    API Key（留空保持不变）
+                    API Key（换地址后不会沿用原密钥）
                   </label>
                   <input
                     id={`role-key-${role.id}`}

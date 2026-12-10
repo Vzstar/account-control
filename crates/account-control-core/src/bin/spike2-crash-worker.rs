@@ -9,6 +9,7 @@
 use std::io::Write;
 use std::path::PathBuf;
 
+use account_control_core::data_dir::DataDirLock;
 use account_control_core::domain::DraftDeliveryStatus;
 use account_control_core::store::Store;
 use account_control_core::vault::SecretVault;
@@ -18,7 +19,11 @@ fn main() {
     let mut args = std::env::args().skip(1);
     let db_path = PathBuf::from(args.next().expect("usage: spike2-crash-worker <db_path>"));
     let vault = SecretVault::from_env().expect("ACCOUNT_CONTROL_MASTER_KEY required");
-    let store = Store::open(&db_path, vault).expect("open WAL store");
+    let data_dir_lock = DataDirLock::acquire(db_path.parent().expect("database directory"))
+        .expect("lock test data directory");
+    let store = Store::open(&db_path, vault)
+        .expect("open WAL store")
+        .with_data_dir_lock(data_dir_lock);
 
     let now = Utc::now();
     let leased = store

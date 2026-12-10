@@ -10,6 +10,7 @@
     "windows": [
       {
         "label": "main",
+        "create": false,
         "title": "账号矩阵控制台",
         "width": 1360,
         "height": 860,

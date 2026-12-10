@@ -32,6 +32,6 @@ Preconditions:
 ## Gotchas
 
 - `测试连接` tests the candidate form fields without saving; always click `保存设置` afterward before testing downstream brief generation.
-- Leaving the API key field blank when saving keeps the existing encrypted key intact; checking `保存时清除已保存的简易模式 API Key` clears it.
+- Leaving the key blank preserves it for the same provider base URL. When changing providers, enter the new provider's key to test or save its credentials. To remove the current key explicitly, check `保存时清除已保存的简易模式 API Key`.
 - Environment variables (`AI_CANONICAL_*`, `AI_VARIANT_*`, `AI_EMBEDDING_*`) take precedence over SQLite BYOK settings and show an override notice banner.
 - The `一键回滚至上一稳定版本` button is disabled while running on the built-in `v1.0.0` baseline with no prior imported pack.

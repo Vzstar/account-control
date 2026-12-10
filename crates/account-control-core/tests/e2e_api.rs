@@ -44,12 +44,22 @@ use sha2::{Digest, Sha256};
 use tempfile::TempDir;
 use tower::ServiceExt;
 
+#[path = "e2e_api/account_bindings.rs"]
+mod account_bindings;
+#[path = "e2e_api/browser_profiles.rs"]
+mod browser_profiles;
+#[path = "e2e_api/scheduler.rs"]
+mod scheduler;
+#[path = "e2e_api/reconcile_generation.rs"]
+mod reconcile_generation;
+
 // --- Outer Seam 1: Local HTTP OpenAI-Compatible Mock + Webhook Receiver ---
 
 #[derive(Default)]
 struct MockAiState {
     canonical_responses: VecDeque<String>,
     variant_responses: VecDeque<String>,
+    embedding_overrides: VecDeque<Result<Vec<f32>, StatusCode>>,
     webhook_events: Vec<Value>,
 }
 
@@ -141,13 +151,21 @@ async fn start_mock_http_server(state: Arc<Mutex<MockAiState>>) -> String {
         )
         .route(
             "/v1/embeddings",
-            post(|Json(body): Json<Value>| async move {
-                let input = body["input"].as_str().unwrap_or_default();
-                let vec = local_char_ngram_embedding(input, 4096);
-                Json(json!({
-                    "object": "list",
-                    "data": [{ "object": "embedding", "index": 0, "embedding": vec }]
-                }))
+            post({
+                let state = state.clone();
+                move |Json(body): Json<Value>| {
+                    let result = state.lock().unwrap().embedding_overrides.pop_front();
+                    async move {
+                        let input = body["input"].as_str().unwrap_or_default();
+                        match result.unwrap_or_else(|| Ok(local_char_ngram_embedding(input, 4096))) {
+                            Ok(vector) => (StatusCode::OK, Json(json!({
+                                "object": "list",
+                                "data": [{ "object": "embedding", "index": 0, "embedding": vector }]
+                            }))),
+                            Err(status) => (status, Json(json!({ "error": { "message": "Embedding unavailable" } }))),
+                        }
+                    }
+                }
             }),
         )
         .route(
@@ -308,9 +326,17 @@ impl CardRenderer for DeterministicCardRenderer {
 
 type BrowserHandler = Box<dyn Fn(&BrowserRunnerRequest) -> BrowserRunnerResponse + Send + Sync>;
 
+struct PausedBrowserCall {
+    operation: BrowserOperation,
+    account_id: String,
+    started: Arc<tokio::sync::Notify>,
+    resume: Arc<tokio::sync::Notify>,
+}
+
 struct ScriptedBrowserRunner {
     calls: Arc<Mutex<Vec<BrowserRunnerRequest>>>,
     handler: Arc<Mutex<BrowserHandler>>,
+    pause: Mutex<Option<PausedBrowserCall>>,
 }
 
 impl ScriptedBrowserRunner {
@@ -318,6 +344,7 @@ impl ScriptedBrowserRunner {
         Self {
             calls: Arc::new(Mutex::new(Vec::new())),
             handler: Arc::new(Mutex::new(Box::new(default_browser_response))),
+            pause: Mutex::new(None),
         }
     }
 
@@ -330,6 +357,23 @@ impl ScriptedBrowserRunner {
 
     fn calls(&self) -> Vec<BrowserRunnerRequest> {
         self.calls.lock().unwrap().clone()
+    }
+
+    fn pause_once(
+        &self,
+        operation: BrowserOperation,
+        account_id: &str,
+    ) -> (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>) {
+        let started = Arc::new(tokio::sync::Notify::new());
+        let resume = Arc::new(tokio::sync::Notify::new());
+        let prior = self.pause.lock().unwrap().replace(PausedBrowserCall {
+            operation,
+            account_id: account_id.to_string(),
+            started: started.clone(),
+            resume: resume.clone(),
+        });
+        assert!(prior.is_none(), "a browser pause is already registered");
+        (started, resume)
     }
 }
 
@@ -426,8 +470,22 @@ fn default_browser_response(req: &BrowserRunnerRequest) -> BrowserRunnerResponse
 impl BrowserRunner for ScriptedBrowserRunner {
     async fn execute(&self, req: BrowserRunnerRequest) -> Result<BrowserRunnerResponse, CoreError> {
         self.calls.lock().unwrap().push(req.clone());
-        let handler = self.handler.lock().unwrap();
-        Ok(handler(&req))
+        let response = (self.handler.lock().unwrap())(&req);
+        let pause = {
+            let mut slot = self.pause.lock().unwrap();
+            if slot.as_ref().is_some_and(|pause| {
+                pause.operation == req.operation && pause.account_id == req.account_id
+            }) {
+                slot.take()
+            } else {
+                None
+            }
+        };
+        if let Some(pause) = pause {
+            pause.started.notify_one();
+            pause.resume.notified().await;
+        }
+        Ok(response)
     }
 }
 
@@ -437,6 +495,7 @@ struct TestHarness {
     _tempdir: TempDir,
     db_path: std::path::PathBuf,
     router: Router,
+    orchestrator: Orchestrator,
     clock: Arc<ManualClock>,
     ai_state: Arc<Mutex<MockAiState>>,
     browser: Arc<ScriptedBrowserRunner>,
@@ -445,6 +504,10 @@ struct TestHarness {
 
 impl TestHarness {
     async fn new() -> Self {
+        Self::new_with_config(|_| {}).await
+    }
+
+    async fn new_with_config(configure: impl FnOnce(&mut OrchestratorConfig)) -> Self {
         let tempdir = TempDir::new().unwrap();
         let db_path = tempdir.path().join("account_control.db");
         let media_dir = tempdir.path().join("media");
@@ -484,7 +547,7 @@ impl TestHarness {
             Utc.with_ymd_and_hms(2026, 5, 1, 9, 0, 0).unwrap(),
         ));
 
-        let orch_cfg = OrchestratorConfig {
+        let mut orch_cfg = OrchestratorConfig {
             media_root_dir: media_dir,
             browser_engine: "camoufox".to_string(),
             browser_transport: "dom".to_string(),
@@ -501,6 +564,7 @@ impl TestHarness {
             preflight_validity_hours: 24,
             enforce_preflight_before_exec: true,
         };
+        configure(&mut orch_cfg);
 
         let orch = Orchestrator::new(
             store,
@@ -510,12 +574,13 @@ impl TestHarness {
             clock.clone(),
             orch_cfg,
         );
-        let router = build_router(orch);
+        let router = build_router(orch.clone());
 
         Self {
             _tempdir: tempdir,
             db_path,
             router,
+            orchestrator: orch,
             clock,
             ai_state,
             browser,
@@ -625,6 +690,51 @@ impl TestHarness {
         assert_eq!(active.status, ChannelAccountStatus::Active);
 
         (persona, proxy, active)
+    }
+
+    async fn queue_delivery(&self, account_id: &str) -> DraftDelivery {
+        let brief: Brief = self
+            .json_req(
+                Method::POST,
+                "/api/v1/briefs",
+                Some(json!({
+                    "title": "调度租约回归",
+                    "topic_instruction": "验证投递调度与租约。",
+                    "target_account_ids": [account_id]
+                })),
+                StatusCode::CREATED,
+            )
+            .await;
+        let detail: BriefDetailResponse = self
+            .json_req(
+                Method::GET,
+                &format!("/api/v1/briefs/{}", brief.id),
+                None,
+                StatusCode::OK,
+            )
+            .await;
+        self.json_req(
+            Method::POST,
+            &format!("/api/v1/variants/{}/approve", detail.variants[0].id),
+            Some(json!({})),
+            StatusCode::OK,
+        )
+        .await
+    }
+
+    async fn tick_scheduler(&self) -> SchedulerTickReport {
+        self.json_req(Method::POST, "/api/v1/scheduler/tick", None, StatusCode::OK)
+            .await
+    }
+
+    async fn delivery(&self, id: &str) -> DraftDelivery {
+        let deliveries: Vec<DraftDelivery> = self
+            .json_req(Method::GET, "/api/v1/deliveries", None, StatusCode::OK)
+            .await;
+        deliveries
+            .into_iter()
+            .find(|delivery| delivery.id == id)
+            .unwrap()
     }
 }
 
@@ -1041,10 +1151,14 @@ async fn test_compliance_and_dedup_self_heal_and_30_day_history_window() {
     {
         let mut guard = h.ai_state.lock().unwrap();
         guard.variant_responses.push_back(clean_a.clone());
+        let mut remote_vector = vec![0.0; 4096];
+        remote_vector[0] = 1.0;
+        guard.embedding_overrides.push_back(Ok(remote_vector));
         // 3 attempts for Account B (initial + 2 auto-rewrites)
-        guard.variant_responses.push_back(bad_b.clone());
-        guard.variant_responses.push_back(bad_b.clone());
-        guard.variant_responses.push_back(bad_b.clone());
+        for _ in 0..3 {
+            guard.embedding_overrides.push_back(Err(StatusCode::NOT_FOUND));
+            guard.variant_responses.push_back(bad_b.clone());
+        }
     }
 
     let brief1: Brief = h
@@ -1085,8 +1199,10 @@ async fn test_compliance_and_dedup_self_heal_and_30_day_history_window() {
     // Account B exhausted 2 auto-rewrites and entered human_review_pending flagged red!
     assert_eq!(var_b.retry_count, 2);
     assert!(!var_b.compliance_report.as_ref().unwrap().passed);
-    assert!(!var_b.deduplication_report.as_ref().unwrap().passed);
-    assert!(var_b.deduplication_report.as_ref().unwrap().retries_exhausted);
+    let sibling_dedup = var_b.deduplication_report.as_ref().unwrap();
+    assert!(!sibling_dedup.passed);
+    assert!(sibling_dedup.retries_exhausted);
+    assert!(sibling_dedup.max_sibling_similarity > 0.9);
     assert!(var_b
         .compliance_report
         .as_ref()
@@ -1096,7 +1212,7 @@ async fn test_compliance_and_dedup_self_heal_and_30_day_history_window() {
         .any(|v| v.matched.as_deref() == Some("稳赚不赔")));
 
     // Now deliver Account A's variant at Day 0.
-    let _: DraftDelivery = h
+    let delivered: DraftDelivery = h
         .json_req(
             Method::POST,
             &format!("/api/v1/variants/{}/approve", var_a.id),
@@ -1108,6 +1224,15 @@ async fn test_compliance_and_dedup_self_heal_and_30_day_history_window() {
     let _: SchedulerTickReport = h
         .json_req(Method::POST, "/api/v1/scheduler/tick", Some(json!({})), StatusCode::OK)
         .await;
+    assert_eq!(h.delivery(&delivered.id).await.status, DraftDeliveryStatus::Delivered);
+
+    Connection::open(&h.db_path)
+        .unwrap()
+        .execute("ALTER TABLE account_variants DROP COLUMN embedding_space_json", [])
+        .unwrap();
+    {
+        let _reopened = Store::open(&h.db_path, SecretVault::from_raw_bytes([0x42; 32])).unwrap();
+    }
 
     // Day 15: submit identical copy/cards for Account A -> MUST fail trailing 30-day history dedup!
     h.clock.advance(Duration::days(15));
@@ -1147,6 +1272,18 @@ async fn test_compliance_and_dedup_self_heal_and_30_day_history_window() {
         "15-day repeat on same account must fail 30-day history dedup"
     );
     assert!(d15_dedup.matches.iter().any(|m| m.scope == "history"));
+    assert!(d15_dedup.max_history_similarity > 0.99);
+
+    h.ai_state.lock().unwrap().embedding_overrides.push_back(Err(StatusCode::NOT_FOUND));
+    let edited: AccountVariant = h
+        .json_req(
+            Method::PATCH,
+            &format!("/api/v1/variants/{}", detail_day15.variants[0].id),
+            Some(json!({ "ai_disclosure_enabled": true })),
+            StatusCode::OK,
+        )
+        .await;
+    assert!(edited.deduplication_report.unwrap().max_history_similarity > 0.99);
 
     // Day 31 (advance 16 more days = 31 days after Day 0 delivery): same content MUST now PASS!
     h.clock.advance(Duration::days(16));
@@ -2275,8 +2412,8 @@ async fn test_keyring_bootstrap_recovery_mode_and_non_destructive_reset() {
 
 #[tokio::test]
 async fn test_multi_backend_split_custody_and_preflight_blocking_e2e() {
-    let h = TestHarness::new().await;
-    let (persona, _proxy, _builtin_acct) = h
+    let h = TestHarness::new_with_config(|config| config.max_concurrent_browsers = 1).await;
+    let (persona, _proxy, builtin_acct) = h
         .setup_account("矩阵人设", "checklist", "#E11D48", 18110, "Builtin One")
         .await;
 
@@ -2396,6 +2533,16 @@ async fn test_multi_backend_split_custody_and_preflight_blocking_e2e() {
     assert_eq!(patched.external_profile_id.as_deref(), Some("k998878"));
     assert!(patched.last_preflight_status.is_none());
 
+    let active_again: ChannelAccount = h
+        .json_req(
+            Method::POST,
+            &format!("/api/v1/accounts/{}/session/login", ads_acct.id),
+            Some(json!({})),
+            StatusCode::OK,
+        )
+        .await;
+    assert_eq!(active_again.status, ChannelAccountStatus::Active);
+
     // 5. Preflight hard-blocker (WebRTC leak) blocks login and blocks delivery execution!
     let target_id = ads_acct.id.clone();
     h.browser.set_handler(move |req| {
@@ -2447,44 +2594,19 @@ async fn test_multi_backend_split_custody_and_preflight_blocking_e2e() {
     assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY);
 
     // Create brief + approve delivery -> scheduler tick must NOT execute UploadAndSaveDraft!
-    let brief: Brief = h
-        .json_req(
-            Method::POST,
-            "/api/v1/briefs",
-            Some(json!({
-                "title": "预检拦截测试",
-                "topic_instruction": "验证预检失败拦截投递",
-                "target_account_ids": [ads_acct.id]
-            })),
-            StatusCode::CREATED,
-        )
-        .await;
-    let detail: BriefDetailResponse = h
-        .json_req(
-            Method::GET,
-            &format!("/api/v1/briefs/{}", brief.id),
-            None,
-            StatusCode::OK,
-        )
-        .await;
-    let _: DraftDelivery = h
-        .json_req(
-            Method::POST,
-            &format!("/api/v1/variants/{}/approve", detail.variants[0].id),
-            Some(json!({})),
-            StatusCode::OK,
-        )
-        .await;
-
+    let blocked_delivery = h.queue_delivery(&ads_acct.id).await;
     h.clock.advance(Duration::seconds(90));
-    let _: SchedulerTickReport = h
-        .json_req(
-            Method::POST,
-            "/api/v1/scheduler/tick",
-            Some(json!({})),
-            StatusCode::OK,
-        )
-        .await;
+    let healthy_delivery = h.queue_delivery(&builtin_acct.id).await;
+    h.clock.advance(Duration::seconds(90));
+    h.tick_scheduler().await;
+    assert_eq!(
+        h.delivery(&blocked_delivery.id).await.status,
+        DraftDeliveryStatus::Scheduled
+    );
+    assert_eq!(
+        h.delivery(&healthy_delivery.id).await.status,
+        DraftDeliveryStatus::Delivered
+    );
 
     let upload_calls = h
         .browser
@@ -2849,6 +2971,22 @@ async fn test_byok_settings_encryption_env_precedence_and_connectivity_probe() {
                 tokio::time::sleep(std::time::Duration::from_secs(2)).await;
                 Json(json!({ "choices": [] }))
             }),
+        )
+        .route(
+            "/keyless/chat/completions",
+            post(|headers: HeaderMap| async move {
+                if headers.contains_key(header::AUTHORIZATION) {
+                    StatusCode::UNAUTHORIZED
+                } else {
+                    StatusCode::OK
+                }
+            }),
+        )
+        .route(
+            "/redirect/chat/completions",
+            post(|| async {
+                (StatusCode::TEMPORARY_REDIRECT, [(header::LOCATION, "/keyless/chat/completions")])
+            }),
         );
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2858,6 +2996,7 @@ async fn test_byok_settings_encryption_env_precedence_and_connectivity_probe() {
     });
     let base_ok = format!("http://{addr}/ok");
     let base_slow = format!("http://{addr}/slow");
+    let base_keyless = format!("http://{addr}/keyless");
 
     let tempdir = TempDir::new().unwrap();
     let db_path = tempdir.path().join("settings.db");
@@ -2963,6 +3102,43 @@ async fn test_byok_settings_encryption_env_precedence_and_connectivity_probe() {
         Method::POST,
         "/api/v1/settings/test-ai",
         None,
+        Some(json!({ "base_url": format!("{base_ok}/"), "model": "candidate-model" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let same_provider: TestAiConnectionResponse = serde_json::from_slice(&b).unwrap();
+    assert!(same_provider.ok);
+    assert_eq!(same_provider.model, "candidate-model");
+
+    let (st, b) = send_raw(
+        &router,
+        Method::POST,
+        "/api/v1/settings/test-ai",
+        None,
+        Some(json!({ "base_url": base_keyless })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let keyless_probe: TestAiConnectionResponse = serde_json::from_slice(&b).unwrap();
+    assert!(keyless_probe.ok);
+
+    let (st, b) = send_raw(
+        &router,
+        Method::POST,
+        "/api/v1/settings/test-ai",
+        None,
+        Some(json!({ "base_url": format!("http://{addr}/redirect"), "api_key": "candidate-key" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let redirect_probe: TestAiConnectionResponse = serde_json::from_slice(&b).unwrap();
+    assert_eq!(redirect_probe.error_code.as_deref(), Some("http_error"));
+
+    let (st, b) = send_raw(
+        &router,
+        Method::POST,
+        "/api/v1/settings/test-ai",
+        None,
         Some(json!({
             "base_url": base_ok,
             "api_key": "sk-wrong-key",
@@ -3029,6 +3205,7 @@ async fn test_byok_settings_encryption_env_precedence_and_connectivity_probe() {
 
     // 5. Env override precedence takes priority over DB settings!
     let env_overrides = AiEnvOverrides {
+        canonical_base_url: Some(base_ok.clone()),
         canonical_model: Some("env-override-model".to_string()),
         canonical_api_key: Some("sk-env-override-secret-9999".to_string()),
         ..Default::default()
@@ -3048,4 +3225,58 @@ async fn test_byok_settings_encryption_env_precedence_and_connectivity_probe() {
     assert!(view_env
         .env_override_fields
         .contains(&"AI_CANONICAL_API_KEY".to_string()));
+
+    let (st, b) = send_raw(
+        &router,
+        Method::PUT,
+        "/api/v1/settings",
+        None,
+        Some(json!({
+            "settings_mode": "advanced",
+            "simple_base_url": format!("{base_ok}/"),
+            "canonical_writer": { "base_url": base_ok, "model": "gpt-4.1" },
+            "variant_adapter": { "base_url": base_keyless, "model": "local-chat" },
+            "embedding": { "base_url": base_keyless, "model": "local-embed" },
+            "optional_image_gen": { "base_url": base_keyless, "model": "local-image" }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let split: AppSettingsView = serde_json::from_slice(&b).unwrap();
+    assert!(split.simple_has_api_key && split.canonical_writer.has_api_key);
+    assert!(!split.variant_adapter.has_api_key);
+    assert!(!split.embedding.has_api_key);
+    assert!(!split.optional_image_gen.unwrap().has_api_key);
+
+    let env_url_only = AiRouter::with_store(
+        AiEnvOverrides { canonical_base_url: Some(base_keyless.clone()), ..Default::default() },
+        store.clone(),
+    )
+    .unwrap();
+    assert!(!env_url_only.build_settings_view(&store).unwrap().canonical_writer.has_api_key);
+
+    let (st, b) = send_raw(
+        &router,
+        Method::PUT,
+        "/api/v1/settings",
+        None,
+        Some(json!({
+            "settings_mode": "advanced",
+            "simple_base_url": base_keyless,
+            "canonical_writer": { "base_url": base_keyless, "model": "local-chat" }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let moved: AppSettingsView = serde_json::from_slice(&b).unwrap();
+    assert!(!moved.ai_configured);
+    assert!(!moved.simple_has_api_key && !moved.canonical_writer.has_api_key);
+
+    let env_key_only = AiRouter::with_store(
+        AiEnvOverrides { canonical_api_key: Some("env-only-fixture-key".to_string()), ..Default::default() },
+        store.clone(),
+    )
+    .unwrap();
+    assert!(!env_key_only.build_settings_view(&store).unwrap().canonical_writer.has_api_key);
+
 }
