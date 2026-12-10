@@ -8,7 +8,7 @@ RUN if [ "$USE_RSPROXY" = "1" ]; then \
     fi
 
 COPY Cargo.toml Cargo.lock ./
-COPY crates/account-control-core ./crates/account-control-core
+COPY crates ./crates
 
 RUN cargo build --release -p account-control-core --bin account-control-server
 
@@ -31,17 +31,14 @@ FROM node:22-bookworm AS runtime
 WORKDIR /app
 
 ENV DEBIAN_FRONTEND=noninteractive
-ARG APT_MIRROR=mirrors.aliyun.com
+ARG APT_MIRROR=deb.debian.org
 RUN if [ -f /etc/apt/sources.list.d/debian.sources ]; then \
       sed -i "s|http://deb.debian.org|https://${APT_MIRROR}|g; s|http://security.debian.org|https://${APT_MIRROR}|g" /etc/apt/sources.list.d/debian.sources; \
     fi && \
     apt-get update && \
-    PKGS="chromium xvfb x11vnc novnc websockify fluxbox fonts-noto-cjk python3 python3-fonttools curl ca-certificates" && \
-    apt-get install --print-uris -qq -y --no-install-recommends $PKGS \
-      | awk '{gsub(/\x27/, "", $1); print $1, $2}' \
-      | xargs -n 2 -P 8 sh -c 'curl -fsSL --retry 3 --max-time 120 -o "/var/cache/apt/archives/$2" "$1"' _ && \
-    apt-get install -y --no-install-recommends $PKGS \
-    && rm -rf /var/lib/apt/lists/* /var/cache/apt/archives/*.deb
+    apt-get install -y --no-install-recommends \
+      chromium xvfb x11vnc novnc websockify fluxbox fonts-noto-cjk python3 python3-fonttools curl ca-certificates && \
+    rm -rf /var/lib/apt/lists/* /var/cache/apt/archives/*.deb
 
 # Extract standalone NotoSansSC Regular + Bold .otf from NotoSansCJK .ttc for Satori
 COPY docker/extract_noto_sc.py /tmp/extract_noto_sc.py

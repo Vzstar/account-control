@@ -228,6 +228,29 @@ def check_recurring_failure_ratchets() -> None:
         if re.search(r"!\s*bearer_ok\s*&&[^\n]*media", auth_rs):
             fail("auth.rs must reject invalid Authorization header without falling back to ?token=")
 
+    backend_dockerfile = ROOT / "docker/backend.Dockerfile"
+    if backend_dockerfile.exists():
+        df_text = backend_dockerfile.read_text(encoding="utf-8")
+        if re.search(r"xargs[^\n]*curl", df_text):
+            fail(
+                "docker/backend.Dockerfile must not burst parallel xargs+curl apt downloads "
+                "(causes recurring OpenSSL SSL_ERROR_SYSCALL under Docker Desktop proxy; use standard https apt-get install)"
+            )
+        if "https://${APT_MIRROR}" not in df_text and "https://deb.debian.org" not in df_text:
+            fail(
+                "docker/backend.Dockerfile must rewrite Debian apt sources to https:// "
+                "(plain http:// stalls under local Docker proxy)"
+            )
+        if "ARG APT_MIRROR=mirrors.aliyun.com" in df_text:
+            fail(
+                "docker/backend.Dockerfile must default APT_MIRROR to deb.debian.org "
+                "(mirrors.aliyun.com repeatedly triggers TLS resets under local proxy)"
+            )
+        if "COPY crates ./crates" not in df_text:
+            fail(
+                "docker/backend.Dockerfile must COPY full crates/ directory so multi-member Cargo workspace resolves cleanly"
+            )
+
 
 def main() -> int:
     check_no_legacy_python_runner()
