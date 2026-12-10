@@ -3,6 +3,8 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { Font } from 'satori';
 
+declare const __dirname: string | undefined;
+
 export const CJK_FONT_FAMILY = 'XhsSansSC';
 
 export interface LoadedFontBundle {
@@ -64,12 +66,29 @@ export function clearFontCache(): void {
   fontCache.clear();
 }
 
+function resolveModuleDir(): string | undefined {
+  if (typeof __dirname === 'string' && __dirname.length > 0) {
+    return __dirname;
+  }
+  try {
+    if (typeof import.meta?.url === 'string' && import.meta.url.length > 0) {
+      return dirname(fileURLToPath(import.meta.url));
+    }
+  } catch {
+    return undefined;
+  }
+  return undefined;
+}
+
 export function loadCjkFonts(options?: {
   fontPathOverride?: string;
   fontDirOverride?: string;
 }): LoadedFontBundle {
   const explicitFile = options?.fontPathOverride ?? process.env.CARD_RENDERER_FONT_PATH;
-  const explicitDir = options?.fontDirOverride ?? process.env.CARD_RENDERER_FONT_DIR;
+  const explicitDir =
+    options?.fontDirOverride ??
+    process.env.CARD_RENDERER_FONT_DIR ??
+    process.env.ACCOUNT_CONTROL_FONT_DIR;
   const cacheKey = `${explicitFile ?? ''}|${explicitDir ?? ''}`;
 
   const cached = fontCache.get(cacheKey);
@@ -102,9 +121,12 @@ export function loadCjkFonts(options?: {
   if (explicitDir) {
     candidateDirs.push(resolve(explicitDir));
   } else {
-    const currentDir = dirname(fileURLToPath(import.meta.url));
-    candidateDirs.push(resolve(currentDir, '..', 'fonts'));
-    candidateDirs.push(resolve(currentDir, '..', '..', 'fonts'));
+    const currentDir = resolveModuleDir();
+    if (currentDir) {
+      candidateDirs.push(resolve(currentDir, 'fonts'));
+      candidateDirs.push(resolve(currentDir, '..', 'fonts'));
+      candidateDirs.push(resolve(currentDir, '..', '..', 'fonts'));
+    }
     if (process.platform === 'win32') {
       const windir = process.env.WINDIR ?? 'C:\\Windows';
       candidateDirs.push(join(windir, 'Fonts'));
