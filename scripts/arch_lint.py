@@ -266,6 +266,40 @@ def check_recurring_failure_ratchets() -> None:
                     f"web/packages/sidecar/package.json dependencies missing esbuild externals (breaks pnpm strict resolution): {missing_ext}"
                 )
 
+    tauri_conf = ROOT / "crates/account-control-desktop/tauri.conf.json"
+    desktop_runtime = ROOT / "crates/account-control-desktop/src/runtime.rs"
+    if tauri_conf.exists() and desktop_runtime.exists():
+        import json
+
+        conf_data = json.loads(tauri_conf.read_text(encoding="utf-8"))
+        resources = conf_data.get("bundle", {}).get("resources", [])
+        runtime_src = desktop_runtime.read_text(encoding="utf-8")
+        uses_nested_resources = any(
+            isinstance(entry, str) and entry.replace("\\", "/").startswith("resources/runtime")
+            for entry in (resources if isinstance(resources, list) else [])
+        )
+        if uses_nested_resources and '.join("resources").join("runtime")' not in runtime_src:
+            fail(
+                "crates/account-control-desktop/src/runtime.rs must probe <resource_dir>/resources/runtime "
+                "to match Tauri v2 bundle.resources ('resources/runtime/**/*') layout"
+            )
+        if r'r"\\?\"' not in runtime_src:
+            fail(
+                "crates/account-control-desktop/src/runtime.rs must strip Windows verbatim \\\\?\\ path prefix "
+                "(Node.js v24 fails with EISDIR on verbatim script paths)"
+            )
+
+    error_rs = (ROOT / "crates/account-control-core/src/error.rs").read_text(encoding="utf-8")
+    if "tracing::error!" not in error_rs:
+        fail("crates/account-control-core/src/error.rs IntoResponse must log 5xx API failures with tracing::error!")
+
+    ai_router_rs = (ROOT / "crates/account-control-core/src/ai_router.rs").read_text(encoding="utf-8")
+    if "local_char_ngram_embedding" not in ai_router_rs:
+        fail(
+            "crates/account-control-core/src/ai_router.rs must fall back to local_char_ngram_embedding "
+            "when chat-only providers return 404/405/501 on /embeddings"
+        )
+
 
 def main() -> int:
     check_no_legacy_python_runner()
