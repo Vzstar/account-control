@@ -1,5 +1,5 @@
 import { spawn, type ChildProcess } from 'node:child_process';
-import { existsSync, mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -36,6 +36,9 @@ export class MockAntidetectServer {
       '--no-first-run',
       '--no-default-browser-check',
       '--disable-gpu',
+      '--disable-background-networking',
+      '--password-store=basic',
+      '--use-mock-keychain',
       '--disable-blink-features=AutomationControlled',
       'about:blank',
     ];
@@ -43,31 +46,66 @@ export class MockAntidetectServer {
       args.push('--no-sandbox', '--disable-dev-shm-usage');
     }
 
+    const childEnv = { ...process.env };
+    delete childEnv.DBUS_SESSION_BUS_ADDRESS;
+
     const proc = spawn(target.executablePath, args, {
       stdio: ['ignore', 'pipe', 'pipe'],
+      env: childEnv,
     });
     this.browserProc = proc;
 
+    const activePortPath = join(this.userDataDir, 'DevToolsActivePort');
     const stderrWsUrl = await new Promise<string>((resolve, reject) => {
       let buffer = '';
+      let settled = false;
+      const finish = (wsUrl: string): void => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        clearInterval(portPoller);
+        proc.stderr?.off('data', onData);
+        resolve(wsUrl);
+      };
+      const fail = (err: Error): void => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        clearInterval(portPoller);
+        proc.stderr?.off('data', onData);
+        reject(err);
+      };
+
       const timer = setTimeout(() => {
-        reject(new Error(`Timed out waiting for CDP DevTools URL. stderr=${buffer}`));
-      }, 15_000);
+        fail(new Error(`Timed out waiting for CDP DevTools URL. stderr=${buffer}`));
+      }, 30_000);
+
+      const portPoller = setInterval(() => {
+        if (!existsSync(activePortPath)) return;
+        try {
+          const lines = readFileSync(activePortPath, 'utf8')
+            .split(/\r?\n/)
+            .map((line) => line.trim())
+            .filter(Boolean);
+          if (lines.length >= 2 && /^\d+$/.test(lines[0])) {
+            finish(`ws://127.0.0.1:${lines[0]}${lines[1]}`);
+          }
+        } catch {
+          // Wait for Chrome to finish writing DevToolsActivePort
+        }
+      }, 150);
 
       const onData = (chunk: Buffer): void => {
         buffer += chunk.toString('utf8');
         const match = buffer.match(/DevTools listening on (ws:\/\/\S+)/);
         if (match && match[1]) {
-          clearTimeout(timer);
-          proc.stderr?.off('data', onData);
-          resolve(match[1]);
+          finish(match[1]);
         }
       };
 
       proc.stderr?.on('data', onData);
       proc.once('exit', (code) => {
-        clearTimeout(timer);
-        reject(new Error(`Mock CDP Chrome exited early with code ${String(code)}: ${buffer}`));
+        fail(new Error(`Mock CDP Chrome exited early with code ${String(code)}: ${buffer}`));
       });
     });
 
