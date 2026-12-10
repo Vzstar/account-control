@@ -1,5 +1,7 @@
+use std::fs::{self, OpenOptions};
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
 use account_control_core::ai_router::{AiEnvOverrides, AiRouter};
@@ -22,6 +24,82 @@ use tracing::{error, info, warn};
 const BROWSER_TIMEOUT: Duration = Duration::from_secs(180);
 const CARD_RENDER_TIMEOUT: Duration = Duration::from_secs(60);
 const DEFAULT_DEV_SIDECAR_REL: &str = "web/packages/sidecar/dist/sidecar.cjs";
+const MAX_DESKTOP_LOG_BYTES: u64 = 5 * 1024 * 1024;
+
+#[derive(Clone)]
+pub struct DesktopLogMakeWriter {
+    file: Option<Arc<StdMutex<fs::File>>>,
+}
+
+pub struct DesktopLogWriter {
+    file: Option<Arc<StdMutex<fs::File>>>,
+}
+
+impl Write for DesktopLogWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let _ = std::io::stderr().write_all(buf);
+        if let Some(ref file) = self.file {
+            if let Ok(mut guard) = file.lock() {
+                let _ = guard.write_all(buf);
+            }
+        }
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        let _ = std::io::stderr().flush();
+        if let Some(ref file) = self.file {
+            if let Ok(mut guard) = file.lock() {
+                let _ = guard.flush();
+            }
+        }
+        Ok(())
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for DesktopLogMakeWriter {
+    type Writer = DesktopLogWriter;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        DesktopLogWriter {
+            file: self.file.clone(),
+        }
+    }
+}
+
+pub fn open_desktop_log_file(data_dir: &Path) -> std::io::Result<(PathBuf, Arc<StdMutex<fs::File>>)> {
+    let logs_dir = normalize_windows_verbatim_path(data_dir).join("logs");
+    fs::create_dir_all(&logs_dir)?;
+    let log_path = logs_dir.join("desktop.log");
+    if let Ok(meta) = fs::metadata(&log_path) {
+        if meta.len() >= MAX_DESKTOP_LOG_BYTES {
+            let rotated = logs_dir.join("desktop.log.1");
+            let _ = fs::remove_file(&rotated);
+            let _ = fs::rename(&log_path, &rotated);
+        }
+    }
+    let file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&log_path)?;
+    Ok((log_path, Arc::new(StdMutex::new(file))))
+}
+
+pub fn init_desktop_tracing(data_dir: &Path) -> Option<PathBuf> {
+    let (log_path, file) = match open_desktop_log_file(data_dir) {
+        Ok((path, f)) => (Some(path), Some(f)),
+        Err(_) => (None, None),
+    };
+    let make_writer = DesktopLogMakeWriter { file };
+    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| "account_control_core=info,account_control_desktop=info".into());
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_ansi(false)
+        .with_writer(make_writer)
+        .try_init();
+    log_path
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DesktopBootstrapPayload {
@@ -65,23 +143,59 @@ impl DesktopRuntimeConfig {
     }
 }
 
+pub fn normalize_windows_verbatim_path(path: &Path) -> PathBuf {
+    let raw = path.to_string_lossy();
+    if let Some(unc_rest) = raw.strip_prefix(r"\\?\UNC\") {
+        return PathBuf::from(format!(r"\\{unc_rest}"));
+    }
+    if let Some(local_rest) = raw.strip_prefix(r"\\?\") {
+        return PathBuf::from(local_rest);
+    }
+    path.to_path_buf()
+}
+
 pub fn resolve_data_dir(app_data_dir: Option<&Path>) -> PathBuf {
     if let Ok(override_dir) = std::env::var("ACCOUNT_CONTROL_DATA_DIR") {
         let trimmed = override_dir.trim();
         if !trimmed.is_empty() {
-            return PathBuf::from(trimmed);
+            return normalize_windows_verbatim_path(Path::new(trimmed));
         }
     }
     if let Some(base) = app_data_dir {
-        return base.join("data");
+        return normalize_windows_verbatim_path(base).join("data");
     }
     PathBuf::from("./data")
 }
 
-pub fn resolve_sidecar_commands(resource_dir: Option<&Path>) -> ResolvedSidecarRuntime {
+fn bundled_runtime_candidates(resource_dir: Option<&Path>) -> Vec<PathBuf> {
+    let mut candidates = Vec::new();
+    let mut push_base = |base: PathBuf| {
+        let normalized = normalize_windows_verbatim_path(&base);
+        for candidate in [
+            normalized.join("resources").join("runtime"),
+            normalized.join("runtime"),
+        ] {
+            if !candidates.contains(&candidate) {
+                candidates.push(candidate);
+            }
+        }
+    };
+
     if let Some(res_dir) = resource_dir {
-        let runtime_dir = res_dir.join("runtime");
-        let node_bin_name = if cfg!(windows) { "node.exe" } else { "node" };
+        push_base(res_dir.to_path_buf());
+    }
+    if let Ok(exe_path) = std::env::current_exe() {
+        if let Some(exe_dir) = exe_path.parent() {
+            push_base(exe_dir.to_path_buf());
+        }
+    }
+
+    candidates
+}
+
+pub fn resolve_sidecar_commands(resource_dir: Option<&Path>) -> ResolvedSidecarRuntime {
+    let node_bin_name = if cfg!(windows) { "node.exe" } else { "node" };
+    for runtime_dir in bundled_runtime_candidates(resource_dir) {
         let bundled_node = runtime_dir.join("node").join(node_bin_name);
         let bundled_sidecar = runtime_dir.join("sidecar").join("sidecar.cjs");
         let bundled_fonts = runtime_dir.join("fonts");
@@ -379,7 +493,12 @@ mod tests {
     use serde_json::{json, Value};
     use tempfile::TempDir;
 
-    use super::{resolve_sidecar_commands, DesktopRuntime, DesktopRuntimeConfig};
+    use super::{
+        normalize_windows_verbatim_path, open_desktop_log_file, resolve_data_dir,
+        resolve_sidecar_commands, DesktopLogMakeWriter, DesktopRuntime, DesktopRuntimeConfig,
+    };
+    use std::io::Write;
+    use tracing_subscriber::fmt::MakeWriter;
 
     fn test_config(tmp: &TempDir) -> DesktopRuntimeConfig {
         DesktopRuntimeConfig {
@@ -631,5 +750,95 @@ mod tests {
             fallback.card_renderer_spec.args.last().map(String::as_str),
             Some("card-render")
         );
+    }
+
+    #[test]
+    fn resolve_sidecar_commands_supports_tauri_nested_resources_and_strips_verbatim_prefix() {
+        let tmp = TempDir::new().expect("create temp dir");
+        let runtime_dir = tmp.path().join("resources").join("runtime");
+        let node_dir = runtime_dir.join("node");
+        let sidecar_dir = runtime_dir.join("sidecar");
+        let fonts_dir = runtime_dir.join("fonts");
+
+        std::fs::create_dir_all(&node_dir).expect("create node dir");
+        std::fs::create_dir_all(&sidecar_dir).expect("create sidecar dir");
+        std::fs::create_dir_all(&fonts_dir).expect("create fonts dir");
+
+        let node_bin_name = if cfg!(windows) { "node.exe" } else { "node" };
+        let node_path = node_dir.join(node_bin_name);
+        let sidecar_path = sidecar_dir.join("sidecar.cjs");
+        std::fs::write(&node_path, b"stub-node").expect("write stub node");
+        std::fs::write(&sidecar_path, b"console.log('{}');").expect("write stub sidecar");
+
+        let input_resource_dir = if cfg!(windows) {
+            std::fs::canonicalize(tmp.path()).expect("canonicalize temp resource dir")
+        } else {
+            tmp.path().to_path_buf()
+        };
+        let expected_base = normalize_windows_verbatim_path(&input_resource_dir);
+        let expected_runtime = expected_base.join("resources").join("runtime");
+        let expected_node = expected_runtime.join("node").join(node_bin_name);
+        let expected_sidecar = expected_runtime.join("sidecar").join("sidecar.cjs");
+        let expected_fonts = expected_runtime.join("fonts");
+
+        let resolved = resolve_sidecar_commands(Some(&input_resource_dir));
+        assert!(
+            resolved.using_bundled_runtime,
+            "must resolve Tauri v2 NSIS layout <resource_dir>/resources/runtime"
+        );
+        assert!(
+            !resolved.browser_spec.program.starts_with(r"\\?\"),
+            "bundled node program path must strip Windows verbatim prefix: {}",
+            resolved.browser_spec.program
+        );
+        assert!(
+            !resolved.browser_spec.args[0].starts_with(r"\\?\"),
+            "bundled sidecar path must strip Windows verbatim prefix (Node v24 throws EISDIR otherwise): {}",
+            resolved.browser_spec.args[0]
+        );
+        assert!(
+            !resolved
+                .font_dir
+                .as_ref()
+                .expect("bundled font_dir resolved")
+                .to_string_lossy()
+                .starts_with(r"\\?\"),
+            "bundled font_dir must strip Windows verbatim prefix"
+        );
+        assert_eq!(resolved.browser_spec.program, expected_node.to_string_lossy());
+        assert_eq!(
+            resolved.browser_spec.args,
+            vec![
+                expected_sidecar.to_string_lossy().into_owned(),
+                "browser".to_string()
+            ]
+        );
+        assert_eq!(resolved.font_dir, Some(expected_fonts));
+
+        let normalized_data = resolve_data_dir(Some(std::path::Path::new(
+            r"\\?\D:\soft\AccountControl\app-data",
+        )));
+        assert_eq!(
+            normalized_data.to_string_lossy(),
+            std::path::Path::new(r"D:\soft\AccountControl\app-data")
+                .join("data")
+                .to_string_lossy()
+        );
+    }
+
+    #[test]
+    fn desktop_log_writer_persists_entries_under_data_dir_logs() {
+        let tmp = TempDir::new().expect("create temp dir");
+        let (log_path, file) =
+            open_desktop_log_file(tmp.path()).expect("open desktop log file");
+        assert!(log_path.ends_with(std::path::Path::new("logs").join("desktop.log")));
+
+        let maker = DesktopLogMakeWriter { file: Some(file) };
+        let mut writer = maker.make_writer();
+        writeln!(writer, "INFO desktop log smoke entry").expect("write log line");
+        writer.flush().expect("flush log line");
+
+        let content = std::fs::read_to_string(&log_path).expect("read desktop log");
+        assert!(content.contains("INFO desktop log smoke entry"));
     }
 }

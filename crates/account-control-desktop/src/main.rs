@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use account_control_desktop::runtime::{
-    DesktopBootstrapPayload, DesktopRuntime, DesktopRuntimeConfig,
+    init_desktop_tracing, DesktopBootstrapPayload, DesktopRuntime, DesktopRuntimeConfig,
 };
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
@@ -54,20 +54,15 @@ fn trigger_graceful_exit(app: AppHandle, runtime: Arc<DesktopRuntime>, exiting: 
 }
 
 fn main() {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| {
-                "account_control_core=info,account_control_desktop=info".into()
-            }),
-        )
-        .init();
-
     tauri::Builder::default()
         .setup(|app| {
             let app_data_dir = app.path().app_data_dir().ok();
             let resource_dir = app.path().resource_dir().ok();
             let config =
                 DesktopRuntimeConfig::from_desktop_paths(app_data_dir.as_deref(), resource_dir);
+            if let Some(log_path) = init_desktop_tracing(&config.data_dir) {
+                info!(log_file = %log_path.display(), "desktop file logging initialized");
+            }
 
             let runtime = tauri::async_runtime::block_on(DesktopRuntime::start(config))
                 .map_err(|err| Box::new(err) as Box<dyn std::error::Error>)?;
