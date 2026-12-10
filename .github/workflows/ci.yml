@@ -11,7 +11,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install Linux Tauri & Chromium system dependencies
+      - name: Install Linux Tauri & CJK Font Dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
@@ -19,8 +19,9 @@ jobs:
             libayatana-appindicator3-dev \
             librsvg2-dev \
             libssl-dev \
-            chromium \
-            fonts-noto-cjk
+            fonts-noto-cjk \
+            python3-fonttools
+          sudo /usr/bin/python3 docker/extract_noto_sc.py
 
       - uses: dtolnay/rust-toolchain@stable
         with:
