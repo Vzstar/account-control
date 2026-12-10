@@ -16,6 +16,7 @@
   "dependencies": {
     "@account-control/card-renderer": "workspace:*",
     "@account-control/shared-types": "workspace:*",
+    "@resvg/resvg-js": "^2.6.2",
     "playwright-core": "^1.51.1"
   },
   "devDependencies": {

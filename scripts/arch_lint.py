@@ -251,6 +251,21 @@ def check_recurring_failure_ratchets() -> None:
                 "docker/backend.Dockerfile must COPY full crates/ directory so multi-member Cargo workspace resolves cleanly"
             )
 
+    sidecar_build_mjs = ROOT / "web/packages/sidecar/scripts/build.mjs"
+    sidecar_pkg_json = ROOT / "web/packages/sidecar/package.json"
+    if sidecar_build_mjs.exists() and sidecar_pkg_json.exists():
+        import json
+
+        ext_match = re.search(r"external:\s*\[([^\]]+)\]", sidecar_build_mjs.read_text(encoding="utf-8"))
+        if ext_match:
+            externals = set(re.findall(r"['\"]([^'\"]+)['\"]", ext_match.group(1)))
+            deps = set(json.loads(sidecar_pkg_json.read_text(encoding="utf-8")).get("dependencies", {}).keys())
+            missing_ext = sorted(externals - deps)
+            if missing_ext:
+                fail(
+                    f"web/packages/sidecar/package.json dependencies missing esbuild externals (breaks pnpm strict resolution): {missing_ext}"
+                )
+
 
 def main() -> int:
     check_no_legacy_python_runner()

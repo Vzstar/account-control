@@ -78,6 +78,9 @@ importers:
       '@account-control/shared-types':
         specifier: workspace:*
         version: link:../shared-types
+      '@resvg/resvg-js':
+        specifier: ^2.6.2
+        version: 2.6.2
       playwright-core:
         specifier: ^1.51.1
         version: 1.65.2
