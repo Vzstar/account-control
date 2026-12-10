@@ -71,9 +71,25 @@ impl CoreError {
 impl IntoResponse for CoreError {
     fn into_response(self) -> Response {
         let (status, code) = self.status_and_code();
+        let message = self.to_string();
+        if status.is_server_error() {
+            tracing::error!(
+                status = status.as_u16(),
+                code,
+                error = %message,
+                "API request failed"
+            );
+        } else {
+            tracing::warn!(
+                status = status.as_u16(),
+                code,
+                error = %message,
+                "API request rejected"
+            );
+        }
         let body = ApiErrorBody {
             code: code.to_string(),
-            message: self.to_string(),
+            message,
         };
         (status, Json(body)).into_response()
     }

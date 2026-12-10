@@ -19,6 +19,7 @@ pub const XHS_MAX_CARDS: usize = 9;
 pub const XHS_CARD_WIDTH: u32 = 1080;
 pub const XHS_CARD_HEIGHT: u32 = 1440;
 pub const XHS_MAX_IMAGE_BYTES: u64 = 20 * 1024 * 1024;
+pub const LOCAL_EMBEDDING_DIM: usize = 4096;
 
 #[derive(Debug, Clone, Copy)]
 pub struct DeduplicationThresholds {

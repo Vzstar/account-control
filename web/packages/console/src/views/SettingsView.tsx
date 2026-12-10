@@ -450,11 +450,11 @@ export function SettingsView({
               </div>
 
               <div className="field">
-                <label htmlFor="ai-simple-emb">去重向量模型（Embedding Model）</label>
+                <label htmlFor="ai-simple-emb">去重向量模型（Embedding Model，选填）</label>
                 <input
                   id="ai-simple-emb"
                   className="input mono"
-                  placeholder="例如：text-embedding-3-small"
+                  placeholder="留空或上游不支持 /embeddings 时自动使用本地中文向量"
                   value={simpleEmbeddingModel}
                   onChange={(e) => setSimpleEmbeddingModel(e.target.value)}
                 />

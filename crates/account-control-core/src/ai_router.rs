@@ -9,7 +9,9 @@ use crate::domain::{
     SettingsMode, TestAiConnectionRequest, TestAiConnectionResponse,
 };
 use crate::error::CoreError;
+use crate::gates::{local_char_ngram_embedding, LOCAL_EMBEDDING_DIM};
 use crate::store::{Store, StoredAppSettings, StoredAppSettingsSecrets};
+use tracing::{error, warn};
 
 const MAX_STRUCTURED_RETRIES: usize = 2;
 
@@ -689,6 +691,24 @@ Brief Title: {}\nCanonical Asset JSON: {}{}",
         if !resp.status().is_success() {
             let status = resp.status();
             let err_body = resp.text().await.unwrap_or_default();
+            let preview: String = err_body.chars().take(240).collect();
+            if is_embedding_unsupported_response(status, &err_body) {
+                warn!(
+                    url = %url,
+                    model = %cfg.embedding.model,
+                    status = status.as_u16(),
+                    body_preview = %preview,
+                    "remote embedding endpoint unsupported; falling back to local char n-gram embedding"
+                );
+                return Ok(local_char_ngram_embedding(text, LOCAL_EMBEDDING_DIM));
+            }
+            error!(
+                url = %url,
+                model = %cfg.embedding.model,
+                status = status.as_u16(),
+                body_preview = %preview,
+                "remote embedding endpoint returned error"
+            );
             return Err(CoreError::AiRouter(format!(
                 "embedding endpoint returned {status}: {err_body}"
             )));
@@ -737,6 +757,14 @@ Brief Title: {}\nCanonical Asset JSON: {}{}",
         if !resp.status().is_success() {
             let status = resp.status();
             let err_body = resp.text().await.unwrap_or_default();
+            let preview: String = err_body.chars().take(240).collect();
+            error!(
+                url = %url,
+                model = %endpoint.model,
+                status = status.as_u16(),
+                body_preview = %preview,
+                "chat completion endpoint returned error"
+            );
             return Err(CoreError::AiRouter(format!(
                 "chat completion returned {status}: {err_body}"
             )));
@@ -754,6 +782,22 @@ Brief Title: {}\nCanonical Asset JSON: {}{}",
             .and_then(|c| c.message.content)
             .ok_or_else(|| CoreError::AiRouter("chat completion returned empty choice".to_string()))
     }
+}
+
+fn is_embedding_unsupported_response(status: reqwest::StatusCode, err_body: &str) -> bool {
+    if matches!(status.as_u16(), 404 | 405 | 501) {
+        return true;
+    }
+    if status.as_u16() == 400 {
+        let lower = err_body.to_ascii_lowercase();
+        return lower.contains("model_not_found")
+            || lower.contains("not_found_error")
+            || lower.contains("does not exist")
+            || lower.contains("does not support")
+            || lower.contains("not supported")
+            || lower.contains("unsupported");
+    }
+    false
 }
 
 fn non_empty_str(s: &str) -> Option<String> {
@@ -948,4 +992,125 @@ fn parse_json_payload<T: serde::de::DeserializeOwned>(raw: &str) -> Result<T, Co
 
     serde_json::from_str(stripped)
         .map_err(|e| CoreError::Validation(format!("malformed structured JSON: {e}")))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use axum::http::StatusCode;
+    use axum::routing::post;
+    use axum::{Json, Router};
+    use serde_json::json;
+
+    use super::{AiRoleEndpoint, AiRouter, AiRouterConfig};
+    use crate::gates::{cosine_similarity, local_char_ngram_embedding};
+
+    async fn spawn_mock_embedding_server(
+        status: StatusCode,
+        body: serde_json::Value,
+    ) -> String {
+        let app = Router::new().route(
+            "/v1/embeddings",
+            post(move || {
+                let payload = body.clone();
+                async move { (status, Json(payload)) }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock embedding server");
+        let addr = listener.local_addr().expect("mock local addr");
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        format!("http://{addr}/v1")
+    }
+
+    fn router_for_base(base_url: String) -> AiRouter {
+        let ep = AiRoleEndpoint {
+            base_url,
+            api_key: "sk-test".to_string(),
+            model: "text-embedding-3-small".to_string(),
+            temperature: 0.0,
+        };
+        AiRouter::new(AiRouterConfig {
+            canonical_writer: ep.clone(),
+            variant_adapter: ep.clone(),
+            embedding: ep,
+            optional_image_gen: None,
+            request_timeout: Duration::from_secs(5),
+        })
+        .expect("build ai router")
+    }
+
+    #[tokio::test]
+    async fn embed_text_falls_back_to_local_ngram_when_endpoint_returns_404() {
+        let base_url = spawn_mock_embedding_server(
+            StatusCode::NOT_FOUND,
+            json!({
+                "error": {
+                    "message": "Not Found (request_id: repro-404)",
+                    "type": "not_found_error",
+                    "param": null,
+                    "code": "not_found_error"
+                }
+            }),
+        )
+        .await;
+
+        let router = router_for_base(base_url);
+        let text = "冬季通勤效率工作清单：地铁、电动车、公交与自驾对比";
+        let vec = router
+            .embed_text(text)
+            .await
+            .expect("404 unsupported embedding endpoint must fall back to local n-gram vector");
+        assert_eq!(vec.len(), 4096);
+        let expected = local_char_ngram_embedding(text, 4096);
+        assert!((cosine_similarity(&vec, &expected) - 1.0).abs() < 1e-5);
+    }
+
+    #[tokio::test]
+    async fn embed_text_still_errors_on_401_unauthorized() {
+        let base_url = spawn_mock_embedding_server(
+            StatusCode::UNAUTHORIZED,
+            json!({
+                "error": {
+                    "message": "Invalid API key",
+                    "type": "invalid_request_error",
+                    "code": "invalid_api_key"
+                }
+            }),
+        )
+        .await;
+
+        let router = router_for_base(base_url);
+        let err = router
+            .embed_text("测试鉴权失败不降级")
+            .await
+            .expect_err("401 unauthorized must not silently fall back");
+        assert!(err.to_string().contains("401"));
+    }
+
+    #[tokio::test]
+    async fn embed_text_falls_back_when_provider_returns_400_model_not_found() {
+        let base_url = spawn_mock_embedding_server(
+            StatusCode::BAD_REQUEST,
+            json!({
+                "error": {
+                    "message": "The model `text-embedding-3-small` does not exist",
+                    "type": "invalid_request_error",
+                    "code": "model_not_found"
+                }
+            }),
+        )
+        .await;
+
+        let router = router_for_base(base_url);
+        let vec = router
+            .embed_text("模型不存在时自动降级到本地向量")
+            .await
+            .expect("400 model_not_found must fall back to local n-gram vector");
+        assert_eq!(vec.len(), 4096);
+    }
 }
