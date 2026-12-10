@@ -433,7 +433,6 @@ impl DraftDeliveryStatus {
                 | (Self::Uploading, Self::FailedPermanent)
                 | (Self::Submitting, Self::Delivered)
                 | (Self::Submitting, Self::Ambiguous)
-                | (Self::Submitting, Self::Scheduled)
                 | (Self::Submitting, Self::FailedPermanent)
                 | (Self::Ambiguous, Self::Delivered)
                 | (Self::Ambiguous, Self::Scheduled)

@@ -117,7 +117,8 @@ fn adr0003_delivery_state_machine_enforces_reconcile_before_retry() {
         );
     }
 
-    // Required reconciliation path
+    // Required reconciliation path (Submitting must never jump directly back to Scheduled)
+    assert!(Submitting.transition_to(Scheduled).is_err());
     assert!(Submitting.transition_to(Ambiguous).is_ok());
     assert!(Ambiguous.transition_to(Delivered).is_ok());
     assert!(Ambiguous.transition_to(Scheduled).is_ok());
@@ -985,4 +986,317 @@ async fn phase15_shutdown_coordinator_drains_and_checkpoints_submitting_to_ambig
     assert!(events
         .iter()
         .any(|e| e.event_type == "delivery_shutdown_checkpointed" && e.entity_id == del.id));
+}
+
+#[test]
+fn formal_transition_delivery_cas_and_lease_fencing_protect_terminal_delivered() {
+    use account_control_core::domain::{
+        CardKind, CardSpec, CreateBriefRequest, CreateChannelAccountRequest, CreatePersonaRequest,
+        ExecutionBackend, PersonaStyleConfig, PlatformRendition, RenderedCardFile, VariantStatus,
+    };
+    use chrono::Utc;
+    use uuid::Uuid;
+
+    let dir = TempDir::new().unwrap();
+    let db_path = dir.path().join("fencing.db");
+    let vault = SecretVault::from_raw_bytes([0x55_u8; 32]);
+    let store = Store::open(&db_path, vault).unwrap();
+    let now = Utc::now();
+
+    let persona = store
+        .create_persona(
+            CreatePersonaRequest {
+                name: "形式化校验人设".to_string(),
+                topic_positioning: "协议安全测试".to_string(),
+                tone_of_voice: "精确".to_string(),
+                default_template_id: TemplateId::Checklist,
+                style_config: PersonaStyleConfig::default(),
+            },
+            now,
+        )
+        .unwrap();
+    let acct = store
+        .create_account(
+            CreateChannelAccountRequest {
+                persona_id: persona.id,
+                platform: Platform::Xiaohongshu,
+                display_name: "Fencing Test Acct".to_string(),
+                execution_backend: ExecutionBackend::BuiltinBrowser,
+                external_profile_id: None,
+                proxy_endpoint_id: None,
+                is_dev_direct: true,
+            },
+            now,
+        )
+        .unwrap();
+    store
+        .transition_account_status(&acct.id, ChannelAccountStatus::Active, None, now)
+        .unwrap();
+
+    let brief = store
+        .create_brief(
+            CreateBriefRequest {
+                title: "Fencing Brief".to_string(),
+                topic_instruction: "Verify lease fencing and CAS terminal protection".to_string(),
+                reference_text: None,
+                raw_image_paths: vec![],
+                target_account_ids: vec![acct.id.clone()],
+                require_canonical_review: false,
+            },
+            now,
+        )
+        .unwrap();
+    let variant_id = Uuid::new_v4().to_string();
+    store
+        .upsert_variant(
+            &variant_id,
+            &brief.id,
+            &acct.id,
+            VariantStatus::Approved,
+            "标题",
+            "正文",
+            &["标签".to_string()],
+            TemplateId::Checklist,
+            &[CardSpec {
+                kind: CardKind::Cover,
+                heading: "H".to_string(),
+                bullets: vec![],
+                body: "B".to_string(),
+                footer: "F".to_string(),
+                image_path: None,
+            }],
+            true,
+            0,
+            None,
+            None,
+            None,
+            now,
+        )
+        .unwrap();
+    let rend_id = Uuid::new_v4().to_string();
+    store
+        .save_rendition(&PlatformRendition {
+            id: rend_id.clone(),
+            variant_id: variant_id.clone(),
+            version: 1,
+            platform: Platform::Xiaohongshu,
+            template_id: TemplateId::Checklist,
+            ai_disclosure_enabled: true,
+            image_urls: vec![],
+            rendered_files: vec![RenderedCardFile {
+                index: 0,
+                path: dir.path().join("c1.png").to_string_lossy().to_string(),
+                width: 1080,
+                height: 1440,
+                bytes: 128,
+                sha256: "abc".to_string(),
+                safe_zone_ok: true,
+                overflow_detected: false,
+            }],
+            safe_zone_ok: true,
+            overflow_detected: false,
+            image_phashes: vec![0],
+            output_dir: dir.path().to_string_lossy().to_string(),
+            created_at: now,
+        })
+        .unwrap();
+
+    let del = store
+        .create_delivery(
+            &acct.id,
+            &variant_id,
+            &rend_id,
+            &build_idempotency_key(&acct.id, &rend_id, 1),
+            now,
+            now,
+        )
+        .unwrap();
+
+    // First fenced lease produces a unique fencing token.
+    let leased1 = store
+        .acquire_due_delivery_leases_fenced(now, "worker-a", 240, 2, 10)
+        .unwrap();
+    assert_eq!(leased1.len(), 1);
+    let token1 = leased1[0].lease_token.clone();
+    assert!(token1.starts_with("worker-a:"));
+
+    // Wrong fencing token must be rejected with Conflict.
+    let wrong_token_err = store
+        .transition_delivery_fenced(
+            &del.id,
+            DraftDeliveryStatus::Uploading,
+            None,
+            false,
+            false,
+            None,
+            None,
+            false,
+            Some("worker-a:wrong-token"),
+            now,
+        )
+        .unwrap_err();
+    assert!(
+        wrong_token_err.to_string().contains("stale lease fencing token"),
+        "expected fencing conflict, got: {wrong_token_err}"
+    );
+
+    // Move Leased -> Uploading -> Submitting with valid token1, then recover via expiry.
+    store
+        .transition_delivery_fenced(
+            &del.id,
+            DraftDeliveryStatus::Uploading,
+            None,
+            false,
+            false,
+            None,
+            None,
+            false,
+            Some(&token1),
+            now,
+        )
+        .unwrap();
+    store
+        .transition_delivery_fenced(
+            &del.id,
+            DraftDeliveryStatus::Submitting,
+            None,
+            true,
+            false,
+            None,
+            None,
+            false,
+            Some(&token1),
+            now,
+        )
+        .unwrap();
+
+    // Direct Submitting -> Scheduled must fail at state-machine boundary.
+    assert!(store
+        .transition_delivery_fenced(
+            &del.id,
+            DraftDeliveryStatus::Scheduled,
+            None,
+            false,
+            false,
+            None,
+            None,
+            true,
+            Some(&token1),
+            now,
+        )
+        .is_err());
+
+    // Simulate lease expiry -> Ambiguous clears lease_owner; stale token1 can no longer write Delivered.
+    let recovered = store
+        .recover_interrupted_deliveries(now + chrono::Duration::seconds(300), false)
+        .unwrap();
+    assert_eq!(recovered.len(), 1);
+    assert!(store
+        .transition_delivery_fenced(
+            &del.id,
+            DraftDeliveryStatus::Delivered,
+            Some("remote_stale".to_string()),
+            false,
+            false,
+            None,
+            None,
+            true,
+            Some(&token1),
+            now,
+        )
+        .is_err());
+
+    // Reconcile Ambiguous -> Scheduled, acquire second lease under same worker_id -> must get distinct token2.
+    store
+        .transition_delivery(
+            &del.id,
+            DraftDeliveryStatus::Scheduled,
+            None,
+            false,
+            true,
+            None,
+            Some(now),
+            true,
+            now,
+        )
+        .unwrap();
+    let leased2 = store
+        .acquire_due_delivery_leases_fenced(now, "worker-a", 240, 2, 10)
+        .unwrap();
+    assert_eq!(leased2.len(), 1);
+    let token2 = leased2[0].lease_token.clone();
+    assert_ne!(token1, token2, "each lease acquisition must mint a fresh fencing token");
+
+    // Complete delivery cleanly with token2 -> Delivered is strictly terminal.
+    store
+        .transition_delivery_fenced(
+            &del.id,
+            DraftDeliveryStatus::Uploading,
+            None,
+            false,
+            false,
+            None,
+            None,
+            false,
+            Some(&token2),
+            now,
+        )
+        .unwrap();
+    store
+        .transition_delivery_fenced(
+            &del.id,
+            DraftDeliveryStatus::Submitting,
+            None,
+            true,
+            false,
+            None,
+            None,
+            false,
+            Some(&token2),
+            now,
+        )
+        .unwrap();
+    store
+        .transition_delivery_fenced(
+            &del.id,
+            DraftDeliveryStatus::Delivered,
+            Some("remote_final".to_string()),
+            false,
+            false,
+            None,
+            None,
+            true,
+            Some(&token2),
+            now,
+        )
+        .unwrap();
+
+    // Terminal Delivered cannot be overwritten to Scheduled, Ambiguous, or NeedsManualReconciliation.
+    for forbidden in [
+        DraftDeliveryStatus::Scheduled,
+        DraftDeliveryStatus::Ambiguous,
+        DraftDeliveryStatus::NeedsManualReconciliation,
+    ] {
+        assert!(
+            store
+                .transition_delivery(
+                    &del.id,
+                    forbidden,
+                    None,
+                    false,
+                    false,
+                    None,
+                    None,
+                    true,
+                    now,
+                )
+                .is_err(),
+            "Delivered must remain terminal against transition to {}",
+            forbidden.as_str()
+        );
+    }
+    assert_eq!(
+        store.get_delivery(&del.id).unwrap().status,
+        DraftDeliveryStatus::Delivered
+    );
 }

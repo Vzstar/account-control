@@ -1268,7 +1268,9 @@ async fn test_account_quarantine_isolation_webhook_and_resume() {
         .await;
     let del_a = deliveries.iter().find(|d| d.account_id == acct_a.id).unwrap();
     let del_b = deliveries.iter().find(|d| d.account_id == acct_b.id).unwrap();
-    assert_eq!(del_a.status, DraftDeliveryStatus::Scheduled);
+    // Account A failed after entering Submitting -> must transition to Ambiguous (never directly to Scheduled)
+    // so remote reconciliation runs before any retry once quarantine is resolved.
+    assert_eq!(del_a.status, DraftDeliveryStatus::Ambiguous);
     assert_eq!(del_b.status, DraftDeliveryStatus::Delivered);
     assert!(del_b.remote_draft_id.is_some());
 
@@ -1278,13 +1280,15 @@ async fn test_account_quarantine_isolation_webhook_and_resume() {
         .iter()
         .any(|w| w["event_type"] == "AccountQuarantined" && w["account_id"] == acct_a.id));
 
-    // Another tick while Account A is quarantined must NOT execute Account A's frozen delivery.
+    // Another tick while Account A is quarantined must NOT execute or reconcile Account A's frozen delivery.
     let tick_frozen: SchedulerTickReport = h
         .json_req(Method::POST, "/api/v1/scheduler/tick", Some(json!({})), StatusCode::OK)
         .await;
     assert_eq!(tick_frozen.deliveries_processed, 0);
+    assert_eq!(tick_frozen.reconciled_count, 0);
 
-    // Operator resolves quarantine -> restore default handler -> Account A delivers cleanly!
+    // Operator resolves quarantine -> restore default handler -> first tick reconciles (Absent -> Scheduled),
+    // then advancing past backoff allows the next tick to deliver cleanly.
     h.browser.set_handler(default_browser_response);
     let resumed: ChannelAccount = h
         .json_req(
@@ -1296,6 +1300,12 @@ async fn test_account_quarantine_isolation_webhook_and_resume() {
         .await;
     assert_eq!(resumed.status, ChannelAccountStatus::Active);
 
+    let tick_reconciled: SchedulerTickReport = h
+        .json_req(Method::POST, "/api/v1/scheduler/tick", Some(json!({})), StatusCode::OK)
+        .await;
+    assert_eq!(tick_reconciled.reconciled_count, 1);
+
+    h.clock.advance(Duration::seconds(240));
     let tick_resumed: SchedulerTickReport = h
         .json_req(Method::POST, "/api/v1/scheduler/tick", Some(json!({})), StatusCode::OK)
         .await;

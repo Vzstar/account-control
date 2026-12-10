@@ -35,7 +35,7 @@ use crate::keyring::{reset_encrypted_credentials, KeyringStore};
 use crate::preflight::{evaluate_environment_preflight, EnvironmentPreflightInput};
 use crate::runners::{BrowserRunner, CardRenderer};
 use crate::shutdown::ShutdownCoordinator;
-use crate::store::Store;
+use crate::store::{LeasedDelivery, Store};
 
 const MAX_GATE_RETRIES: u32 = 2;
 const MAX_TRANSIENT_DELIVERY_ATTEMPTS: u32 = 5;
@@ -70,7 +70,7 @@ impl OrchestratorConfig {
             per_account_hourly_cap: env_usize("PER_ACCOUNT_HOURLY_CAP", 4),
             jitter_min_secs: env_i64("JITTER_MIN_SECS", 30),
             jitter_max_secs: env_i64("JITTER_MAX_SECS", 180),
-            lease_duration_secs: env_i64("LEASE_DURATION_SECS", 180),
+            lease_duration_secs: env_i64("LEASE_DURATION_SECS", 240),
             max_reconcile_attempts: env_u32("MAX_RECONCILE_ATTEMPTS", 3),
             dedup_thresholds: DeduplicationThresholds {
                 max_sibling_cosine: env_f32("DEDUP_MAX_SIBLING_COSINE", 0.75),
@@ -1447,8 +1447,8 @@ impl Orchestrator {
             canaries_run += 1;
         }
 
-        // 4. Acquire due `scheduled` leases respecting active account, per-account cap, and global cap.
-        let leased = self.store.acquire_due_delivery_leases(
+        // 4. Acquire due `scheduled` leases with per-lease fencing tokens.
+        let leased = self.store.acquire_due_delivery_leases_fenced(
             now,
             &self.config.worker_id,
             self.config.lease_duration_secs,
@@ -1457,10 +1457,10 @@ impl Orchestrator {
         )?;
 
         let mut handles = Vec::with_capacity(leased.len());
-        for delivery in leased {
+        for leased_item in leased {
             let this = self.clone();
             handles.push(tokio::spawn(async move {
-                this.execute_leased_delivery(delivery).await
+                this.execute_leased_delivery(leased_item).await
             }));
         }
 
@@ -1599,9 +1599,15 @@ impl Orchestrator {
         }
     }
 
-    async fn execute_leased_delivery(&self, delivery: DraftDelivery) -> Result<(), CoreError> {
+    async fn execute_leased_delivery(&self, leased: LeasedDelivery) -> Result<(), CoreError> {
+        let LeasedDelivery {
+            delivery,
+            lease_token,
+        } = leased;
+        let lease_owner = Some(lease_token.as_str());
+
         let Some(_in_flight) = self.shutdown.try_enter_in_flight() else {
-            let _ = self.store.transition_delivery(
+            let _ = self.store.transition_delivery_fenced(
                 &delivery.id,
                 DraftDeliveryStatus::Scheduled,
                 None,
@@ -1610,6 +1616,7 @@ impl Orchestrator {
                 Some("service shutting down; delivery returned to queue".to_string()),
                 None,
                 true,
+                lease_owner,
                 self.clock.now(),
             );
             return Ok(());
@@ -1617,7 +1624,7 @@ impl Orchestrator {
 
         let account = self.store.get_account(&delivery.account_id)?;
         if account.status != ChannelAccountStatus::Active {
-            self.store.transition_delivery(
+            self.store.transition_delivery_fenced(
                 &delivery.id,
                 DraftDeliveryStatus::Scheduled,
                 None,
@@ -1626,6 +1633,7 @@ impl Orchestrator {
                 Some("account no longer active; delivery returned to queue".to_string()),
                 None,
                 true,
+                lease_owner,
                 self.clock.now(),
             )?;
             return Ok(());
@@ -1633,7 +1641,7 @@ impl Orchestrator {
 
         if let Err(preflight_err) = self.ensure_preflight_ready(&account).await {
             let now = self.clock.now();
-            self.store.transition_delivery(
+            self.store.transition_delivery_fenced(
                 &delivery.id,
                 DraftDeliveryStatus::Scheduled,
                 None,
@@ -1642,6 +1650,7 @@ impl Orchestrator {
                 Some(preflight_err.to_string()),
                 None,
                 true,
+                lease_owner,
                 now,
             )?;
             self.store.record_audit_event(
@@ -1688,7 +1697,7 @@ impl Orchestrator {
 
         // Persist `uploading` then `submitting` BEFORE invoking the browser runner so an
         // abrupt `kill -9` during `upload_and_save_draft` always recovers to `ambiguous`.
-        self.store.transition_delivery(
+        self.store.transition_delivery_fenced(
             &delivery.id,
             DraftDeliveryStatus::Uploading,
             None,
@@ -1697,9 +1706,10 @@ impl Orchestrator {
             None,
             None,
             false,
+            lease_owner,
             self.clock.now(),
         )?;
-        self.store.transition_delivery(
+        self.store.transition_delivery_fenced(
             &delivery.id,
             DraftDeliveryStatus::Submitting,
             None,
@@ -1708,17 +1718,31 @@ impl Orchestrator {
             None,
             None,
             false,
+            lease_owner,
             self.clock.now(),
         )?;
 
-        let runner_res = self.browser_runner.execute(req).await;
+        // Bound execution strictly below lease_duration_secs so dropping the future kills
+        // any lingering subprocess (`kill_on_drop(true)`) before lease expiry can re-lease.
+        let max_exec_secs = self.config.lease_duration_secs.saturating_sub(5).max(1) as u64;
+        let runner_res = match tokio::time::timeout(
+            std::time::Duration::from_secs(max_exec_secs),
+            self.browser_runner.execute(req),
+        )
+        .await
+        {
+            Ok(res) => res,
+            Err(_) => Err(CoreError::Runner(format!(
+                "delivery runner exceeded lease safety window ({max_exec_secs}s); aborted prior to lease expiry"
+            ))),
+        };
         let now = self.clock.now();
 
         let resp = match runner_res {
             Ok(resp) => resp,
             Err(err) => {
                 // Unknown process crash / timeout mid-submit -> MUST transition to `ambiguous`!
-                self.store.transition_delivery(
+                self.store.transition_delivery_fenced(
                     &delivery.id,
                     DraftDeliveryStatus::Ambiguous,
                     None,
@@ -1727,6 +1751,7 @@ impl Orchestrator {
                     Some(format!("runner execution failed mid-submit: {err}")),
                     None,
                     true,
+                    lease_owner,
                     now,
                 )?;
                 self.store.record_audit_event(
@@ -1749,7 +1774,7 @@ impl Orchestrator {
             let remote_id = resp
                 .remote_draft_id
                 .unwrap_or_else(|| format!("remote_{}", delivery.id));
-            self.store.transition_delivery(
+            self.store.transition_delivery_fenced(
                 &delivery.id,
                 DraftDeliveryStatus::Delivered,
                 Some(remote_id.clone()),
@@ -1758,6 +1783,7 @@ impl Orchestrator {
                 None,
                 None,
                 true,
+                lease_owner,
                 now,
             )?;
             self.store.record_audit_event(
@@ -1790,16 +1816,18 @@ impl Orchestrator {
             | RunnerErrorCode::CaptchaRequired
             | RunnerErrorCode::AccountRisk => {
                 let reason = format!("{}: {}", err.code, err.message);
-                // Freeze this delivery in `scheduled` (account becomes quarantined so it won't lease).
-                self.store.transition_delivery(
+                // Move post-submit interruption to `ambiguous` and quarantine account so
+                // remote reconciliation runs before any retry once quarantine is resolved.
+                self.store.transition_delivery_fenced(
                     &delivery.id,
-                    DraftDeliveryStatus::Scheduled,
+                    DraftDeliveryStatus::Ambiguous,
                     None,
                     false,
                     false,
                     Some(reason.clone()),
                     None,
                     true,
+                    lease_owner,
                     now,
                 )?;
                 self.quarantine_account(
@@ -1814,7 +1842,7 @@ impl Orchestrator {
                 .await?;
             }
             RunnerErrorCode::SubmitAmbiguous => {
-                self.store.transition_delivery(
+                self.store.transition_delivery_fenced(
                     &delivery.id,
                     DraftDeliveryStatus::Ambiguous,
                     None,
@@ -1823,6 +1851,7 @@ impl Orchestrator {
                     Some(format!("{}: {}", err.code, err.message)),
                     None,
                     true,
+                    lease_owner,
                     now,
                 )?;
                 self.store.record_audit_event(
@@ -1839,7 +1868,7 @@ impl Orchestrator {
             RunnerErrorCode::TransientNetwork => {
                 let updated_attempts = delivery.attempt_count + 1;
                 if updated_attempts >= MAX_TRANSIENT_DELIVERY_ATTEMPTS {
-                    self.store.transition_delivery(
+                    self.store.transition_delivery_fenced(
                         &delivery.id,
                         DraftDeliveryStatus::FailedPermanent,
                         None,
@@ -1848,19 +1877,20 @@ impl Orchestrator {
                         Some(format!("transient retries exhausted: {}", err.message)),
                         None,
                         true,
+                        lease_owner,
                         now,
                     )?;
                 } else {
-                    let backoff = self.backoff_with_jitter(updated_attempts);
-                    self.store.transition_delivery(
+                    self.store.transition_delivery_fenced(
                         &delivery.id,
-                        DraftDeliveryStatus::Scheduled,
+                        DraftDeliveryStatus::Ambiguous,
                         None,
                         false,
                         false,
                         Some(format!("{}: {}", err.code, err.message)),
-                        Some(now + backoff),
+                        None,
                         true,
+                        lease_owner,
                         now,
                     )?;
                 }
@@ -1870,14 +1900,14 @@ impl Orchestrator {
                     &delivery.id,
                     Some(&account.id),
                     "warning",
-                    &format!("Transient network error: {}", err.message),
+                    &format!("Transient network error moved delivery to ambiguous for reconciliation: {}", err.message),
                     json!({ "attempt": updated_attempts }),
                     now,
                 )?;
             }
             RunnerErrorCode::SelectorBroken => {
                 let msg = format!("{}: {}", err.code, err.message);
-                self.store.transition_delivery(
+                self.store.transition_delivery_fenced(
                     &delivery.id,
                     DraftDeliveryStatus::FailedPermanent,
                     None,
@@ -1886,6 +1916,7 @@ impl Orchestrator {
                     Some(msg.clone()),
                     None,
                     true,
+                    lease_owner,
                     now,
                 )?;
                 self.store.record_audit_event(
@@ -1909,7 +1940,7 @@ impl Orchestrator {
             }
             RunnerErrorCode::InvalidInput => {
                 let msg = format!("{}: {}", err.code, err.message);
-                self.store.transition_delivery(
+                self.store.transition_delivery_fenced(
                     &delivery.id,
                     DraftDeliveryStatus::FailedPermanent,
                     None,
@@ -1918,6 +1949,7 @@ impl Orchestrator {
                     Some(msg.clone()),
                     None,
                     true,
+                    lease_owner,
                     now,
                 )?;
                 self.store.record_audit_event(
@@ -1936,15 +1968,16 @@ impl Orchestrator {
                     "browser_unavailable: {}（请安装 Chrome/Edge 或切换至 AdsPower / 比特浏览器执行后端）",
                     err.message
                 );
-                self.store.transition_delivery(
+                self.store.transition_delivery_fenced(
                     &delivery.id,
-                    DraftDeliveryStatus::Scheduled,
+                    DraftDeliveryStatus::Ambiguous,
                     None,
                     false,
                     false,
                     Some(msg.clone()),
-                    Some(now + Duration::minutes(5)),
+                    None,
                     true,
+                    lease_owner,
                     now,
                 )?;
                 self.store.record_audit_event(

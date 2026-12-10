@@ -72,6 +72,12 @@ pub struct StoredAppSettings {
     pub preflight_egress_probe_url: String,
 }
 
+#[derive(Debug, Clone)]
+pub struct LeasedDelivery {
+    pub delivery: DraftDelivery,
+    pub lease_token: String,
+}
+
 fn default_adspower_url() -> String {
     DEFAULT_ADSPOWER_API_URL.to_string()
 }
@@ -2555,6 +2561,27 @@ impl Store {
         max_global_concurrency: usize,
         per_account_hourly_cap: usize,
     ) -> Result<Vec<DraftDelivery>, CoreError> {
+        Ok(self
+            .acquire_due_delivery_leases_fenced(
+                now,
+                lease_owner,
+                lease_duration_secs,
+                max_global_concurrency,
+                per_account_hourly_cap,
+            )?
+            .into_iter()
+            .map(|leased| leased.delivery)
+            .collect())
+    }
+
+    pub fn acquire_due_delivery_leases_fenced(
+        &self,
+        now: DateTime<Utc>,
+        lease_owner: &str,
+        lease_duration_secs: i64,
+        max_global_concurrency: usize,
+        per_account_hourly_cap: usize,
+    ) -> Result<Vec<LeasedDelivery>, CoreError> {
         let mut conn = self.conn.lock().expect("sqlite mutex poisoned");
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let now_str = now.to_rfc3339();
@@ -2592,9 +2619,9 @@ impl Store {
             rows
         };
 
-        let mut acquired_ids = Vec::new();
+        let mut acquired: Vec<(String, String)> = Vec::new();
         for (delivery_id, account_id) in candidates {
-            if acquired_ids.len() >= remaining_slots {
+            if acquired.len() >= remaining_slots {
                 break;
             }
 
@@ -2622,21 +2649,27 @@ impl Store {
                 continue;
             }
 
-            tx.execute(
+            let lease_token = format!("{lease_owner}:{}", Uuid::new_v4());
+            let updated = tx.execute(
                 "UPDATE draft_deliveries
                  SET status = 'leased', lease_owner = ?1, lease_expires_at = ?2, updated_at = ?3
                  WHERE id = ?4 AND status = 'scheduled'",
-                params![lease_owner, lease_expires, now_str, delivery_id],
+                params![lease_token, lease_expires, now_str, delivery_id],
             )?;
-            acquired_ids.push(delivery_id);
+            if updated == 1 {
+                acquired.push((delivery_id, lease_token));
+            }
         }
 
         tx.commit()?;
         drop(conn);
 
-        let mut out = Vec::with_capacity(acquired_ids.len());
-        for id in acquired_ids {
-            out.push(self.get_delivery(&id)?);
+        let mut out = Vec::with_capacity(acquired.len());
+        for (id, lease_token) in acquired {
+            out.push(LeasedDelivery {
+                delivery: self.get_delivery(&id)?,
+                lease_token,
+            });
         }
         Ok(out)
     }
@@ -2654,67 +2687,191 @@ impl Store {
         clear_lease: bool,
         now: DateTime<Utc>,
     ) -> Result<DraftDelivery, CoreError> {
-        let current = self.get_delivery(delivery_id)?;
-        let validated = current.status.transition_to(next)?;
+        self.transition_delivery_fenced(
+            delivery_id,
+            next,
+            remote_draft_id,
+            increment_attempt,
+            increment_reconcile,
+            last_error,
+            new_scheduled_at,
+            clear_lease,
+            None,
+            now,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn transition_delivery_fenced(
+        &self,
+        delivery_id: &str,
+        next: DraftDeliveryStatus,
+        remote_draft_id: Option<String>,
+        increment_attempt: bool,
+        increment_reconcile: bool,
+        last_error: Option<String>,
+        new_scheduled_at: Option<DateTime<Utc>>,
+        clear_lease: bool,
+        expected_lease_owner: Option<&str>,
+        now: DateTime<Utc>,
+    ) -> Result<DraftDelivery, CoreError> {
+        let mut conn = self.conn.lock().expect("sqlite mutex poisoned");
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+
+        let row = tx
+            .query_row(
+                "SELECT status, remote_draft_id, attempt_count, reconcile_attempts,
+                        scheduled_at, delivered_at, lease_owner
+                 FROM draft_deliveries
+                 WHERE id = ?1",
+                params![delivery_id],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, Option<String>>(1)?,
+                        r.get::<_, u32>(2)?,
+                        r.get::<_, u32>(3)?,
+                        r.get::<_, String>(4)?,
+                        r.get::<_, Option<String>>(5)?,
+                        r.get::<_, Option<String>>(6)?,
+                    ))
+                },
+            )
+            .optional()?
+            .ok_or_else(|| CoreError::NotFound(format!("draft delivery '{delivery_id}' not found")))?;
+
+        let (
+            current_status_str,
+            current_remote_id,
+            current_attempt_count,
+            current_reconcile_attempts,
+            current_scheduled_at,
+            current_delivered_at,
+            current_lease_owner,
+        ) = row;
+
+        let current_status = DraftDeliveryStatus::from_str(&current_status_str)?;
+        if let Some(expected_owner) = expected_lease_owner {
+            if current_lease_owner.as_deref() != Some(expected_owner) {
+                return Err(CoreError::Conflict(format!(
+                    "stale lease fencing token for delivery '{delivery_id}' (expected '{expected_owner}', actual {:?})",
+                    current_lease_owner
+                )));
+            }
+        }
+        let validated = current_status.transition_to(next)?;
+
         let attempt_count = if increment_attempt {
-            current.attempt_count + 1
+            current_attempt_count + 1
         } else {
-            current.attempt_count
+            current_attempt_count
         };
         let reconcile_attempts = if increment_reconcile {
-            current.reconcile_attempts + 1
+            current_reconcile_attempts + 1
         } else {
-            current.reconcile_attempts
+            current_reconcile_attempts
         };
-        let scheduled_at = new_scheduled_at.unwrap_or(current.scheduled_at);
+        let scheduled_at_str = new_scheduled_at
+            .map(|dt| dt.to_rfc3339())
+            .unwrap_or(current_scheduled_at);
         let delivered_at = if validated == DraftDeliveryStatus::Delivered {
             Some(now.to_rfc3339())
         } else {
-            current.delivered_at.map(|d| d.to_rfc3339())
+            current_delivered_at
         };
-        let final_remote_id = remote_draft_id.or(current.remote_draft_id);
+        let final_remote_id = remote_draft_id.or(current_remote_id);
+        let now_str = now.to_rfc3339();
 
-        let conn = self.conn.lock().expect("sqlite mutex poisoned");
-        if clear_lease {
-            conn.execute(
+        let updated_rows = match (clear_lease, expected_lease_owner) {
+            (true, Some(expected_owner)) => tx.execute(
                 "UPDATE draft_deliveries
                  SET status = ?1, remote_draft_id = ?2, attempt_count = ?3,
                      reconcile_attempts = ?4, last_error = ?5, scheduled_at = ?6,
                      delivered_at = ?7, lease_owner = NULL, lease_expires_at = NULL,
                      updated_at = ?8
-                 WHERE id = ?9",
+                 WHERE id = ?9 AND status = ?10 AND lease_owner = ?11",
                 params![
                     validated.as_str(),
                     final_remote_id,
                     attempt_count,
                     reconcile_attempts,
                     last_error,
-                    scheduled_at.to_rfc3339(),
+                    scheduled_at_str,
                     delivered_at,
-                    now.to_rfc3339(),
+                    now_str,
                     delivery_id,
+                    current_status.as_str(),
+                    expected_owner,
                 ],
-            )?;
-        } else {
-            conn.execute(
+            )?,
+            (false, Some(expected_owner)) => tx.execute(
                 "UPDATE draft_deliveries
                  SET status = ?1, remote_draft_id = ?2, attempt_count = ?3,
                      reconcile_attempts = ?4, last_error = ?5, scheduled_at = ?6,
                      delivered_at = ?7, updated_at = ?8
-                 WHERE id = ?9",
+                 WHERE id = ?9 AND status = ?10 AND lease_owner = ?11",
                 params![
                     validated.as_str(),
                     final_remote_id,
                     attempt_count,
                     reconcile_attempts,
                     last_error,
-                    scheduled_at.to_rfc3339(),
+                    scheduled_at_str,
                     delivered_at,
-                    now.to_rfc3339(),
+                    now_str,
                     delivery_id,
+                    current_status.as_str(),
+                    expected_owner,
                 ],
-            )?;
+            )?,
+            (true, None) => tx.execute(
+                "UPDATE draft_deliveries
+                 SET status = ?1, remote_draft_id = ?2, attempt_count = ?3,
+                     reconcile_attempts = ?4, last_error = ?5, scheduled_at = ?6,
+                     delivered_at = ?7, lease_owner = NULL, lease_expires_at = NULL,
+                     updated_at = ?8
+                 WHERE id = ?9 AND status = ?10",
+                params![
+                    validated.as_str(),
+                    final_remote_id,
+                    attempt_count,
+                    reconcile_attempts,
+                    last_error,
+                    scheduled_at_str,
+                    delivered_at,
+                    now_str,
+                    delivery_id,
+                    current_status.as_str(),
+                ],
+            )?,
+            (false, None) => tx.execute(
+                "UPDATE draft_deliveries
+                 SET status = ?1, remote_draft_id = ?2, attempt_count = ?3,
+                     reconcile_attempts = ?4, last_error = ?5, scheduled_at = ?6,
+                     delivered_at = ?7, updated_at = ?8
+                 WHERE id = ?9 AND status = ?10",
+                params![
+                    validated.as_str(),
+                    final_remote_id,
+                    attempt_count,
+                    reconcile_attempts,
+                    last_error,
+                    scheduled_at_str,
+                    delivered_at,
+                    now_str,
+                    delivery_id,
+                    current_status.as_str(),
+                ],
+            )?,
+        };
+
+        if updated_rows != 1 {
+            return Err(CoreError::Conflict(format!(
+                "concurrent delivery state transition detected for '{delivery_id}'"
+            )));
         }
+
+        tx.commit()?;
         drop(conn);
         self.get_delivery(delivery_id)
     }
