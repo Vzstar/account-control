@@ -11,6 +11,7 @@ use crate::error::CoreError;
 pub const MASTER_KEY_ENV: &str = "ACCOUNT_CONTROL_MASTER_KEY";
 const VAULT_VERSION_V1: u8 = 0x01;
 const NONCE_LEN: usize = 12;
+const VAULT_SENTINEL_PLAINTEXT: &[u8] = b"account-control-vault-sentinel-v1";
 
 #[derive(Clone)]
 pub struct SecretVault {
@@ -73,6 +74,30 @@ impl SecretVault {
 
     pub fn from_raw_bytes(key_bytes: [u8; 32]) -> Self {
         Self { key_bytes }
+    }
+
+    pub fn generate_random() -> Self {
+        let mut key_bytes = [0u8; 32];
+        OsRng.fill_bytes(&mut key_bytes);
+        Self { key_bytes }
+    }
+
+    pub fn to_base64(&self) -> String {
+        STANDARD.encode(self.key_bytes)
+    }
+
+    pub fn encrypt_sentinel(&self) -> Result<Vec<u8>, CoreError> {
+        self.encrypt(VAULT_SENTINEL_PLAINTEXT)
+    }
+
+    pub fn verify_sentinel(&self, blob: &[u8]) -> Result<(), CoreError> {
+        let plaintext = self.decrypt(blob)?;
+        if plaintext.as_slice() != VAULT_SENTINEL_PLAINTEXT {
+            return Err(CoreError::Vault(
+                "vault sentinel payload mismatch".to_string(),
+            ));
+        }
+        Ok(())
     }
 
     pub fn encrypt(&self, plaintext: &[u8]) -> Result<Vec<u8>, CoreError> {

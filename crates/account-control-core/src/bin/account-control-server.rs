@@ -3,15 +3,18 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use account_control_core::ai_router::{AiRouter, AiRouterConfig};
+use account_control_core::ai_router::{AiEnvOverrides, AiRouter};
 use account_control_core::api::build_router;
 use account_control_core::clock::SystemClock;
-use account_control_core::orchestrator::{Orchestrator, OrchestratorConfig};
-use account_control_core::runners::{
-    CommandSpec, SubprocessBrowserRunner, SubprocessCardRenderer,
+use account_control_core::data_dir::DataDirLock;
+use account_control_core::keyring::{
+    bootstrap_store_with_keyring, BootstrapVaultResult, EnvKeyringStore,
 };
-use account_control_core::store::Store;
+use account_control_core::orchestrator::{Orchestrator, OrchestratorConfig};
+use account_control_core::runners::{SubprocessBrowserRunner, SubprocessCardRenderer};
+use account_control_core::shutdown::ShutdownCoordinator;
 use account_control_core::vault::SecretVault;
+use chrono::Utc;
 use tracing::{error, info};
 
 #[tokio::main]
@@ -25,48 +28,53 @@ async fn main() {
         .init();
 
     // Fail fast if ACCOUNT_CONTROL_MASTER_KEY is missing or invalid (ADR-0005).
-    let vault = match SecretVault::from_env() {
-        Ok(v) => v,
-        Err(err) => {
-            eprintln!("FATAL: {err}");
-            std::process::exit(1);
-        }
-    };
+    if let Err(err) = SecretVault::from_env() {
+        eprintln!("FATAL: {err}");
+        std::process::exit(1);
+    }
 
     let data_dir = PathBuf::from(
         std::env::var("ACCOUNT_CONTROL_DATA_DIR").unwrap_or_else(|_| "./data".to_string()),
     );
+    let data_dir_lock = DataDirLock::acquire(&data_dir).unwrap_or_else(|err| {
+        eprintln!("FATAL: {err}");
+        std::process::exit(1);
+    });
     let db_path = data_dir.join("account_control.db");
-    let store = Store::open(&db_path, vault).expect("failed to open SQLite WAL database");
+    let (store, vault_state) = bootstrap_store_with_keyring(&db_path, &EnvKeyringStore::new())
+        .unwrap_or_else(|err| {
+            eprintln!("FATAL: {err}");
+            std::process::exit(1);
+        });
+    if let BootstrapVaultResult::RecoveryRequired { reason } = vault_state {
+        eprintln!("FATAL: {reason}");
+        std::process::exit(1);
+    }
+    let store = store.with_data_dir_lock(data_dir_lock);
 
-    let ai_router =
-        AiRouter::new(AiRouterConfig::from_env()).expect("failed to initialize AI router");
+    let ai_router = AiRouter::with_store(AiEnvOverrides::from_env(), store.clone())
+        .expect("failed to initialize AI router");
 
-    let browser_runner = match std::env::var("XHS_BROWSER_RUNNER_CMD") {
-        Ok(cmd) if !cmd.trim().is_empty() => SubprocessBrowserRunner::new(
-            CommandSpec::parse_command_line(&cmd, Duration::from_secs(180))
-                .expect("invalid XHS_BROWSER_RUNNER_CMD"),
-        ),
-        _ => SubprocessBrowserRunner::default_command(),
-    };
+    let shutdown = ShutdownCoordinator::new();
 
-    let card_renderer = match std::env::var("CARD_RENDERER_CMD") {
-        Ok(cmd) if !cmd.trim().is_empty() => SubprocessCardRenderer::new(
-            CommandSpec::parse_command_line(&cmd, Duration::from_secs(60))
-                .expect("invalid CARD_RENDERER_CMD"),
-        ),
-        _ => SubprocessCardRenderer::default_command(),
-    };
+    let browser_runner = SubprocessBrowserRunner::from_env()
+        .expect("invalid browser runner command")
+        .with_shutdown(shutdown.clone());
+
+    let card_renderer = SubprocessCardRenderer::from_env()
+        .expect("invalid card renderer command")
+        .with_shutdown(shutdown.clone());
 
     let orch_config = OrchestratorConfig::from_env(&data_dir);
     let orchestrator = Orchestrator::new(
-        store,
+        store.clone(),
         ai_router,
         Arc::new(browser_runner),
         Arc::new(card_renderer),
         Arc::new(SystemClock),
         orch_config,
-    );
+    )
+    .with_shutdown(shutdown.clone());
 
     let recovered = orchestrator
         .startup_recover()
@@ -80,10 +88,14 @@ async fn main() {
         .and_then(|s| s.parse().ok())
         .unwrap_or(5);
     let bg_orch = orchestrator.clone();
+    let bg_shutdown = shutdown.clone();
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_secs(tick_secs.max(1)));
         loop {
             interval.tick().await;
+            if bg_shutdown.is_shutting_down() {
+                break;
+            }
             if let Err(err) = bg_orch.scheduler_tick().await {
                 error!(%err, "background scheduler tick failed");
             }
@@ -100,5 +112,21 @@ async fn main() {
         .await
         .expect("failed to bind TCP listener");
     info!(%bind_addr, db = %db_path.display(), "account-control-server listening");
-    axum::serve(listener, app).await.expect("server exited with error");
+
+    let graceful_shutdown = shutdown.clone();
+    let shutdown_store = store.clone();
+    axum::serve(listener, app)
+        .with_graceful_shutdown(async move {
+            let _ = tokio::signal::ctrl_c().await;
+            info!("received Ctrl-C; starting graceful shutdown");
+            match graceful_shutdown
+                .begin_shutdown(&shutdown_store, Duration::from_secs(15), Utc::now())
+                .await
+            {
+                Ok(report) => info!(?report, "graceful shutdown complete"),
+                Err(err) => error!(%err, "graceful shutdown encountered error"),
+            }
+        })
+        .await
+        .expect("server exited with error");
 }

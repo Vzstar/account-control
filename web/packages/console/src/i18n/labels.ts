@@ -1,11 +1,16 @@
 import type {
+  AdapterPackStatus,
   BriefStatus,
   CardKind,
   ChannelAccountStatus,
   DraftDeliveryStatus,
+  EnvironmentPreflightStatus,
+  ExecutionBackend,
   Platform,
+  PreflightSeverity,
   ProxyScheme,
   ReconcileDeliveryRequest,
+  SettingsMode,
   TemplateId,
   VariantStatus,
 } from '@account-control/shared-types';
@@ -17,6 +22,73 @@ export type ReconcileResolution = NonNullable<
 >;
 
 export const NOVNC_URL = 'http://127.0.0.1:6080/vnc.html';
+
+export const EXECUTION_BACKENDS: readonly ExecutionBackend[] = [
+  'builtin_browser',
+  'adspower',
+  'bitbrowser',
+] as const;
+
+export const EXECUTION_BACKEND_META: Record<
+  ExecutionBackend,
+  { label: string; shortLabel: string; tone: BadgeTone }
+> = {
+  builtin_browser: {
+    label: '内置浏览器 (Chrome/Edge)',
+    shortLabel: '内置浏览器',
+    tone: 'slate',
+  },
+  adspower: {
+    label: 'AdsPower 指纹浏览器',
+    shortLabel: 'AdsPower',
+    tone: 'blue',
+  },
+  bitbrowser: {
+    label: 'BitBrowser 比特浏览器',
+    shortLabel: 'BitBrowser',
+    tone: 'blue',
+  },
+};
+
+export const PREFLIGHT_STATUS_META: Record<
+  EnvironmentPreflightStatus,
+  { label: string; tone: BadgeTone }
+> = {
+  pass: { label: '预检通过', tone: 'emerald' },
+  warn: { label: '预检告警', tone: 'amber' },
+  fail: { label: '预检阻断', tone: 'rose' },
+};
+
+export const PREFLIGHT_SEVERITY_META: Record<
+  PreflightSeverity,
+  { label: string; badgeLabel: string; tone: BadgeTone }
+> = {
+  pass: { label: '预检通过', badgeLabel: '通过', tone: 'emerald' },
+  warn: { label: '预检告警', badgeLabel: '软告警', tone: 'amber' },
+  fail: { label: '预检阻断', badgeLabel: '硬阻断', tone: 'rose' },
+};
+
+export const ADAPTER_PACK_STATUS_META: Record<
+  AdapterPackStatus,
+  { label: string; tone: BadgeTone }
+> = {
+  bundled_baseline: { label: '内置基线', tone: 'slate' },
+  active: { label: '已生效', tone: 'emerald' },
+  rolled_back: { label: '已回滚', tone: 'amber' },
+};
+
+export const SETTINGS_MODE_LABELS: Record<SettingsMode, string> = {
+  simple: '简易模式',
+  advanced: '高级模式',
+};
+
+export const AI_TEST_ERROR_LABELS: Record<string, string> = {
+  auth_failed: '鉴权失败（API Key 无效或无权限）',
+  timeout: '请求超时（接口响应过慢或网络受阻）',
+  model_unavailable: '模型不可用（请核对模型名称或账户配额）',
+  network_error: '网络连接失败（请检查 Base URL 与本地网络）',
+  config_error: '配置不完整（缺少 Base URL、API Key 或模型）',
+};
 
 export const ACCOUNT_STATUS_META: Record<
   ChannelAccountStatus,
@@ -138,4 +210,9 @@ export function formatRuleCategory(category?: string): string {
     RULE_CATEGORY_LABELS[category as keyof typeof RULE_CATEGORY_LABELS] ??
     category
   );
+}
+
+export function formatAiTestErrorCode(code?: string | null): string {
+  if (!code) return '未知错误';
+  return AI_TEST_ERROR_LABELS[code] ?? code;
 }

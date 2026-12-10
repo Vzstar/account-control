@@ -1,0 +1,61 @@
+name: CI
+
+on:
+  push:
+    branches: [master, main]
+  pull_request:
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux Tauri & CJK Font Dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libwebkit2gtk-4.1-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            libssl-dev \
+            fonts-noto-cjk \
+            python3-fonttools
+          sudo /usr/bin/python3 docker/extract_noto_sc.py
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 11
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Architecture & Cross-Language Contract Lint
+        run: python3 scripts/arch_lint.py
+
+      - name: Formal Delivery Protocol Verification
+        run: python3 .agents/skills/verify-delivery-protocol/scripts/model_check.py
+
+      - name: Web Build, Typecheck & Tests
+        working-directory: web
+        env:
+          XHS_RUNNER_NO_SANDBOX: "1"
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm build
+          pnpm typecheck
+          pnpm test
+
+      - name: Rust Clippy & Tests
+        run: |
+          cargo clippy --workspace --all-targets -- -D warnings
+          cargo test --workspace

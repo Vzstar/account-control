@@ -6,10 +6,12 @@ import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Resvg } from '@resvg/resvg-js';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import type {
-  CardRenderRequest,
-  CardRenderResponse,
-  TemplateId,
+import {
+  XHS_CANVAS,
+  XHS_SAFE_ZONE,
+  type CardRenderRequest,
+  type CardRenderResponse,
+  type TemplateId,
 } from '@account-control/shared-types';
 import {
   clearFontCache,
@@ -204,6 +206,49 @@ describe('card-renderer templates, safe zone, and determinism', () => {
     expect(response.rendered_files).toEqual([]);
     expect(response.error?.code).toBe('invalid_input');
     expect(response.error?.message).toContain('CARD_RENDERER_FONT_PATH');
+  });
+
+  it('rejects unsupported .ttc TrueType Collection font paths and preserves 3:4 safe-zone constants', async () => {
+    expect(XHS_CANVAS).toEqual({ width: 1080, height: 1440 });
+    expect(XHS_SAFE_ZONE).toEqual({
+      left: 64,
+      top: 110,
+      right: 960,
+      bottom: 1220,
+      width: 896,
+      height: 1110,
+    });
+
+    clearFontCache();
+    const fakeTtc = join(tempRoot, 'msyh.ttc');
+    writeFileSync(fakeTtc, Buffer.from('ttcf'));
+    const response = await renderCardDeck(
+      {
+        rendition_id: 'rend-ttc-reject',
+        platform: 'xiaohongshu',
+        template_id: 'checklist',
+        persona_style: {
+          primary_color: '#1F2937',
+          accent_color: '#E11D48',
+          background_color: '#FFFDF9',
+          badge_text: '测试',
+        },
+        cards: [
+          {
+            kind: 'cover',
+            heading: 'TTC 字体拒绝检查',
+            bullets: [],
+            body: '',
+            footer: '',
+          },
+        ],
+        output_dir: join(tempRoot, 'ttc-reject'),
+      },
+      { fontPathOverride: fakeTtc }
+    );
+
+    expect(response.ok).toBe(false);
+    expect(response.error?.code).toBe('invalid_input');
   });
 });
 

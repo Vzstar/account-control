@@ -3,9 +3,10 @@ use std::path::Path;
 
 use image::imageops::FilterType;
 use regex::Regex;
+use serde::{Deserialize, Serialize};
 
 use crate::domain::{
-    AccountVariantPayload, CardKind, ComplianceGateReport, ComplianceViolation,
+    AccountVariantPayload, CardKind, CardSpec, ComplianceGateReport, ComplianceViolation,
     DeduplicationGateReport, DeduplicationMatch, ProhibitedRule, RenderedCardFile,
 };
 use crate::error::CoreError;
@@ -19,6 +20,7 @@ pub const XHS_MAX_CARDS: usize = 9;
 pub const XHS_CARD_WIDTH: u32 = 1080;
 pub const XHS_CARD_HEIGHT: u32 = 1440;
 pub const XHS_MAX_IMAGE_BYTES: u64 = 20 * 1024 * 1024;
+pub const LOCAL_EMBEDDING_DIM: usize = 4096;
 
 #[derive(Debug, Clone, Copy)]
 pub struct DeduplicationThresholds {
@@ -41,8 +43,26 @@ impl Default for DeduplicationThresholds {
 pub struct DedupReference {
     pub target_id: String,
     pub scope: String,
-    pub embedding: Vec<f32>,
+    pub text: String,
+    pub embedding: Option<TextEmbedding>,
     pub phashes: Vec<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EmbeddingSpace {
+    LocalCharNgramV1,
+    Remote {
+        base_url: String,
+        requested_model: String,
+        model: String,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub struct TextEmbedding {
+    pub space: EmbeddingSpace,
+    pub vector: Vec<f32>,
 }
 
 pub fn default_prohibited_rules() -> Vec<ProhibitedRule> {
@@ -416,7 +436,8 @@ pub fn local_char_ngram_embedding(text: &str, dim: usize) -> Vec<f32> {
 }
 
 pub fn evaluate_deduplication_gate(
-    candidate_embedding: &[f32],
+    candidate_text: &str,
+    candidate_embedding: &TextEmbedding,
     candidate_phashes: &[u64],
     references: &[DedupReference],
     thresholds: DeduplicationThresholds,
@@ -428,9 +449,29 @@ pub fn evaluate_deduplication_gate(
     let mut global_min_phash: Option<u32> = None;
     let mut matches = Vec::new();
     let mut failure_reasons = Vec::new();
+    let mut local_candidate = None;
 
     for reference in references {
-        let text_sim = cosine_similarity(candidate_embedding, &reference.embedding);
+        let text_similarity = reference
+            .embedding
+            .as_ref()
+            .filter(|embedding| embedding.space == candidate_embedding.space)
+            .and_then(|embedding| comparable_cosine(&candidate_embedding.vector, &embedding.vector))
+            .or_else(|| {
+                let local_candidate = local_candidate.get_or_insert_with(|| {
+                    local_char_ngram_embedding(candidate_text, LOCAL_EMBEDDING_DIM)
+                });
+                let local_reference =
+                    local_char_ngram_embedding(&reference.text, LOCAL_EMBEDDING_DIM);
+                comparable_cosine(local_candidate, &local_reference)
+            });
+        if text_similarity.is_none() {
+            failure_reasons.push(format!(
+                "{} '{}' could not be compared using the available text",
+                reference.scope, reference.target_id,
+            ));
+        }
+        let text_sim = text_similarity.unwrap_or_default();
 
         let mut pair_min_phash: Option<u32> = None;
         for &c_hash in candidate_phashes {
@@ -462,7 +503,7 @@ pub fn evaluate_deduplication_gate(
             thresholds.max_history_cosine
         };
 
-        let text_collision = text_sim >= text_threshold;
+        let text_collision = text_similarity.is_some_and(|similarity| similarity >= text_threshold);
         let phash_collision = pair_min_phash.is_some_and(|d| d <= thresholds.min_phash_hamming);
 
         if text_collision || phash_collision {
@@ -510,16 +551,103 @@ pub fn evaluate_deduplication_gate(
     }
 }
 
-pub fn variant_text_for_embedding(variant: &AccountVariantPayload) -> String {
+fn comparable_cosine(left: &[f32], right: &[f32]) -> Option<f32> {
+    if left.len() != right.len() || !usable_embedding_vector(left) || !usable_embedding_vector(right) {
+        return None;
+    }
+    Some(cosine_similarity(left, right))
+}
+
+fn usable_embedding_vector(vector: &[f32]) -> bool {
+    vector.iter().all(|value| value.is_finite()) && vector.iter().any(|&value| value != 0.0)
+}
+
+pub fn variant_text_for_embedding(
+    title: &str,
+    body: &str,
+    hashtags: &[String],
+    cards: &[CardSpec],
+) -> String {
     let mut parts = vec![
-        variant.title.clone(),
-        variant.body.clone(),
-        variant.hashtags.join(" "),
+        title.to_string(),
+        body.to_string(),
+        hashtags.join(" "),
     ];
-    for card in &variant.cards {
+    for card in cards {
         parts.push(card.heading.clone());
         parts.push(card.bullets.join(" "));
         parts.push(card.body.clone());
     }
     parts.join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dedup_compares_text_in_a_shared_space_and_checks_images_independently() {
+        let embedding = TextEmbedding {
+            space: EmbeddingSpace::Remote {
+                base_url: "http://127.0.0.1:1/v1".to_string(),
+                requested_model: "default-embedding".to_string(),
+                model: "v2".to_string(),
+            },
+            vector: vec![1.0, 0.0],
+        };
+        let EmbeddingSpace::Remote {
+            base_url,
+            requested_model,
+            ..
+        } = &embedding.space
+        else {
+            unreachable!();
+        };
+        let mut reference = DedupReference {
+            target_id: "history-1".to_string(),
+            scope: "history".to_string(),
+            text: "Running routines for a mountain race".to_string(),
+            embedding: Some(TextEmbedding {
+                space: EmbeddingSpace::Remote {
+                    base_url: base_url.clone(),
+                    requested_model: requested_model.clone(),
+                    model: "v1".to_string(),
+                },
+                vector: vec![1.0, 0.0],
+            }),
+            phashes: vec![u64::MAX],
+        };
+        let text = "柜门铰链安装方法";
+        let check = |reference: &DedupReference| {
+            evaluate_deduplication_gate(
+                text,
+                &embedding,
+                &[0],
+                std::slice::from_ref(reference),
+                DeduplicationThresholds::default(),
+                0,
+                false,
+            )
+        };
+        let different_model = check(&reference);
+        assert!(different_model.passed);
+        assert!(different_model.max_history_similarity < 0.78);
+
+        reference.phashes = vec![0];
+        let image_collision = check(&reference);
+        assert!(!image_collision.passed);
+        assert_eq!(image_collision.min_phash_distance, Some(0));
+
+        reference.phashes.clear();
+        reference.embedding = Some(embedding.clone());
+        let same_model = check(&reference);
+        assert!(!same_model.passed);
+        assert_eq!(same_model.max_history_similarity, 1.0);
+
+        reference.text = text.to_string();
+        reference.embedding.as_mut().unwrap().vector = vec![1.0, 0.0, 0.0];
+        let dimension_changed = check(&reference);
+        assert!(!dimension_changed.passed);
+        assert_eq!(dimension_changed.max_history_similarity, 1.0);
+    }
 }

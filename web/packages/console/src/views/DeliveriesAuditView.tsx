@@ -139,17 +139,6 @@ export function DeliveriesAuditView({
       onNotify('amber', '请输入违禁词或正则表达式。');
       return;
     }
-    if (newIsRegex) {
-      try {
-        new RegExp(pattern);
-      } catch (err) {
-        onNotify(
-          'rose',
-          `正则表达式语法无效：${err instanceof Error ? err.message : String(err)}`
-        );
-        return;
-      }
-    }
 
     setEditableRules((prev) => [
       ...prev,
@@ -167,19 +156,6 @@ export function DeliveriesAuditView({
   }
 
   async function handleSaveRules() {
-    for (const rule of editableRules) {
-      if (rule.is_regex) {
-        try {
-          new RegExp(rule.pattern);
-        } catch (err) {
-          onNotify(
-            'rose',
-            `规则「${rule.pattern}」的正则表达式语法无效：${err instanceof Error ? err.message : String(err)}`
-          );
-          return;
-        }
-      }
-    }
     await runAction('save-rules', async () => {
       await api.putComplianceRules(editableRules);
       await onRefresh();

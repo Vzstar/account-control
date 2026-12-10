@@ -17,12 +17,13 @@ use std::time::Instant;
 
 use account_control_core::ai_router::{AiRoleEndpoint, AiRouter, AiRouterConfig};
 use account_control_core::clock::ManualClock;
+use account_control_core::data_dir::DataDirLock;
 use account_control_core::domain::{
-    build_idempotency_key, BrowserOperation, BrowserRunnerRequest, BrowserRunnerResponse,
-    CardKind, CardRenderRequest, CardRenderResponse, CardSpec, ChannelAccountStatus,
-    CreateBriefRequest, CreateChannelAccountRequest, CreatePersonaRequest, CreateProxyRequest,
-    DraftDeliveryStatus, PersonaStyleConfig, Platform, PlatformRendition, ProxyScheme,
-    ReconcileStatus, RenderedCardFile, TemplateId, VariantStatus,
+    build_idempotency_key, BrowserOperation, BrowserRunnerRequest, BrowserRunnerResponse, CardKind,
+    CardRenderRequest, CardRenderResponse, CardSpec, ChannelAccountStatus, CreateBriefRequest,
+    CreateChannelAccountRequest, CreatePersonaRequest, CreateProxyRequest, DraftDeliveryStatus,
+    EnvironmentPreflightProbeOutput, ExecutionBackend, PersonaStyleConfig, Platform,
+    PlatformRendition, ProxyScheme, ReconcileStatus, RenderedCardFile, TemplateId, VariantStatus,
 };
 use account_control_core::error::CoreError;
 use account_control_core::orchestrator::{Orchestrator, OrchestratorConfig};
@@ -54,6 +55,7 @@ impl BrowserRunner for Spike2BrowserDouble {
                         remote_draft_id: Some("xhs_crash_recovered_draft".to_string()),
                         reconcile_status: Some(ReconcileStatus::Found),
                         canary_checks: None,
+                        preflight_probe: None,
                         error: None,
                     })
                 } else {
@@ -63,6 +65,7 @@ impl BrowserRunner for Spike2BrowserDouble {
                         remote_draft_id: None,
                         reconcile_status: Some(ReconcileStatus::Absent),
                         canary_checks: None,
+                        preflight_probe: None,
                         error: None,
                     })
                 }
@@ -75,15 +78,39 @@ impl BrowserRunner for Spike2BrowserDouble {
                     remote_draft_id: Some("xhs_retried_after_absent".to_string()),
                     reconcile_status: None,
                     canary_checks: None,
+                    preflight_probe: None,
                     error: None,
                 })
             }
+            BrowserOperation::EnvironmentPreflight => Ok(BrowserRunnerResponse {
+                ok: true,
+                updated_storage_state: None,
+                remote_draft_id: None,
+                reconcile_status: None,
+                canary_checks: None,
+                preflight_probe: Some(EnvironmentPreflightProbeOutput {
+                    proxy_reachable: true,
+                    proxy_latency_ms: Some(120),
+                    observed_egress_ip: Some("198.51.100.10".to_string()),
+                    observed_geo_country: Some("CN".to_string()),
+                    observed_geo_timezone: Some("Asia/Shanghai".to_string()),
+                    datacenter_ip: Some(false),
+                    webrtc_ips: vec!["198.51.100.10".to_string()],
+                    webdriver_detected: false,
+                    browser_timezone: Some("Asia/Shanghai".to_string()),
+                    browser_locale: Some("zh-CN".to_string()),
+                    fingerprint_hash: Some(format!("fp-{}", req.account_id)),
+                    proxy_error: None,
+                }),
+                error: None,
+            }),
             _ => Ok(BrowserRunnerResponse {
                 ok: true,
                 updated_storage_state: None,
                 remote_draft_id: None,
                 reconcile_status: None,
                 canary_checks: None,
+                preflight_probe: None,
                 error: None,
             }),
         }
@@ -116,7 +143,7 @@ async fn spike2_os_process_kill_recovery_benchmark() {
 
     for trial in 0..total_trials {
         let tempdir = TempDir::new().unwrap();
-        let db_path = tempdir.path().join("spike2_wal.db");
+        let db_path = tempdir.path().join("account_control.db");
         let store = Store::open(&db_path, vault.clone()).unwrap();
 
         let base_now = Utc.with_ymd_and_hms(2026, 5, 10, 10, 0, 0).unwrap();
@@ -151,6 +178,8 @@ async fn spike2_os_process_kill_recovery_benchmark() {
                     persona_id: persona.id.clone(),
                     platform: Platform::Xiaohongshu,
                     display_name: format!("Spike2-Account-{trial}"),
+                    execution_backend: ExecutionBackend::BuiltinBrowser,
+                    external_profile_id: None,
                     proxy_endpoint_id: Some(proxy.id.clone()),
                     is_dev_direct: false,
                 },
@@ -158,13 +187,13 @@ async fn spike2_os_process_kill_recovery_benchmark() {
             )
             .unwrap();
         store
-            .save_account_storage_state(&account.id, &json!({"cookies": []}), base_now)
+            .save_account_storage_state(&account, &json!({"cookies": []}), base_now)
             .unwrap();
         store
-            .transition_account_status(&account.id, ChannelAccountStatus::Active, None, base_now)
+            .transition_account_status(&account, ChannelAccountStatus::Active, None, base_now)
             .unwrap();
         store
-            .record_canary_result(&account.id, true, "fresh", base_now)
+            .record_canary_result(&account, true, "fresh", base_now)
             .unwrap();
 
         let brief = store
@@ -271,13 +300,27 @@ async fn spike2_os_process_kill_recovery_benchmark() {
             "unexpected child output: {line}"
         );
 
+        let duplicate = Command::new(env!("CARGO_BIN_EXE_account-control-server"))
+            .current_dir(tempdir.path())
+            .env(MASTER_KEY_ENV, key_hex)
+            .env("ACCOUNT_CONTROL_DATA_DIR", tempdir.path())
+            .env("ACCOUNT_CONTROL_BIND", "invalid")
+            .output();
+
         // Ungraceful abrupt kill (TerminateProcess on Windows / SIGKILL on Unix).
         child.kill().expect("kill child worker mid-submitting");
         let _ = child.wait();
+        let duplicate = duplicate.expect("run duplicate server");
+        assert_eq!(duplicate.status.code(), Some(1));
+        assert!(
+            String::from_utf8_lossy(&duplicate.stderr).contains("data directory is already in use")
+        );
 
         // Now measure cold reopen + startup_recover + DeliveryReconciliation.
         let t0 = Instant::now();
-        let recovered_store = Store::open(&db_path, vault.clone()).unwrap();
+        let recovered_store = Store::open(&db_path, vault.clone())
+            .unwrap()
+            .with_data_dir_lock(DataDirLock::acquire(tempdir.path()).expect("reclaim after crash"));
         assert_eq!(
             recovered_store.get_delivery(&delivery.id).unwrap().status,
             DraftDeliveryStatus::Submitting,
@@ -337,6 +380,8 @@ async fn spike2_os_process_kill_recovery_benchmark() {
                 dedup_thresholds: Default::default(),
                 alert_webhook_url: None,
                 worker_id: "spike2-recovery-node".to_string(),
+                preflight_validity_hours: 24,
+                enforce_preflight_before_exec: true,
             },
         );
 
@@ -362,7 +407,10 @@ async fn spike2_os_process_kill_recovery_benchmark() {
             if uploads > 0 {
                 duplicate_drafts += uploads;
             }
-            assert_eq!(uploads, 0, "found remote draft must yield 0 duplicate uploads");
+            assert_eq!(
+                uploads, 0,
+                "found remote draft must yield 0 duplicate uploads"
+            );
         } else {
             assert_eq!(
                 recovered_store.get_delivery(&delivery.id).unwrap().status,

@@ -48,10 +48,10 @@ function isVariantFlagged(variant: AccountVariant): boolean {
 
 function getPreviewUrls(variant: AccountVariant): string[] {
   if (variant.image_urls && variant.image_urls.length > 0) {
-    return variant.image_urls;
+    return variant.image_urls.map((url) => api.resolveImageUrl(url));
   }
   if (variant.rendition?.image_urls && variant.rendition.image_urls.length > 0) {
-    return variant.rendition.image_urls;
+    return variant.rendition.image_urls.map((url) => api.resolveImageUrl(url));
   }
   if (variant.rendition?.rendered_files && variant.rendition.rendered_files.length > 0) {
     return variant.rendition.rendered_files.map((file) => {

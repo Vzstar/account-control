@@ -1,6 +1,8 @@
 import type {
   AccountVariant,
+  AdapterPackStateResponse,
   ApiErrorBody,
+  AppSettingsView,
   ApproveCanonicalRequest,
   ApproveVariantRequest,
   AuditEvent,
@@ -13,15 +15,25 @@ import type {
   CreateChannelAccountRequest,
   CreatePersonaRequest,
   CreateProxyRequest,
+  CredentialResetRequest,
+  CredentialResetResponse,
+  DesktopBootstrapPayload,
   DraftDelivery,
+  EnvironmentPreflightReport,
   HealthResponse,
   Persona,
   ProhibitedRule,
   ProxyEndpoint,
   ReconcileDeliveryRequest,
   RejectVariantRequest,
+  SignedAdapterPackEnvelope,
+  TestAiConnectionRequest,
+  TestAiConnectionResponse,
+  UpdateAppSettingsRequest,
+  UpdateChannelAccountRequest,
   UpdatePersonaRequest,
   UpdateVariantRequest,
+  VaultRecoveryStatus,
 } from '@account-control/shared-types';
 
 export class ApiClientError extends Error {
@@ -36,18 +48,133 @@ export class ApiClientError extends Error {
   }
 }
 
-const API_BASE = '/api/v1';
+export function isRecoveryRequiredError(err: unknown): boolean {
+  return (
+    err instanceof ApiClientError &&
+    (err.status === 423 || err.code === 'credential_reset_required')
+  );
+}
+
+interface TauriInternals {
+  invoke: <T>(cmd: string, args?: Record<string, unknown>) => Promise<T>;
+}
+
+interface RuntimeConfig {
+  isDesktop: boolean;
+  apiBaseUrl: string;
+  sessionToken: string | null;
+  mediaToken: string | null;
+}
+
+const DEFAULT_API_BASE = '/api/v1';
+
+let runtimeConfig: RuntimeConfig = {
+  isDesktop: false,
+  apiBaseUrl: DEFAULT_API_BASE,
+  sessionToken: null,
+  mediaToken: null,
+};
+
+function normalizeApiBase(rawBase: string): string {
+  const trimmed = rawBase.trim().replace(/\/+$/, '');
+  return trimmed.length > 0 ? trimmed : DEFAULT_API_BASE;
+}
+
+export async function initDesktopRuntime(): Promise<DesktopBootstrapPayload | null> {
+  const tauriInternals = (
+    window as unknown as { __TAURI_INTERNALS__?: TauriInternals }
+  ).__TAURI_INTERNALS__;
+
+  if (!tauriInternals || typeof tauriInternals.invoke !== 'function') {
+    runtimeConfig = {
+      isDesktop: false,
+      apiBaseUrl: DEFAULT_API_BASE,
+      sessionToken: null,
+      mediaToken: null,
+    };
+    return null;
+  }
+
+  const bootstrap = await tauriInternals.invoke<DesktopBootstrapPayload>(
+    'get_desktop_bootstrap'
+  );
+  runtimeConfig = {
+    isDesktop: true,
+    apiBaseUrl: normalizeApiBase(bootstrap.api_base_url),
+    sessionToken: bootstrap.session_token || null,
+    mediaToken: bootstrap.media_token || null,
+  };
+  return bootstrap;
+}
+
+export function getRuntimeInfo(): { isDesktop: boolean; apiBaseUrl: string } {
+  return {
+    isDesktop: runtimeConfig.isDesktop,
+    apiBaseUrl: runtimeConfig.apiBaseUrl,
+  };
+}
+
+function attachMediaToken(url: string): string {
+  if (!runtimeConfig.mediaToken) {
+    return url;
+  }
+  const [withoutHash, hash] = url.split('#', 2);
+  const basePart = withoutHash ?? url;
+  if (/(?:^|[?&])token=/.test(basePart)) {
+    return url;
+  }
+  const sep = basePart.includes('?') ? '&' : '?';
+  const next = `${basePart}${sep}token=${encodeURIComponent(runtimeConfig.mediaToken)}`;
+  return hash !== undefined ? `${next}#${hash}` : next;
+}
+
+function resolveMediaOriginUrl(rawUrl: string): string {
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return '';
+  if (trimmed.startsWith('data:') || trimmed.startsWith('blob:')) {
+    return trimmed;
+  }
+
+  const apiBase = runtimeConfig.apiBaseUrl;
+  if (trimmed.startsWith('/api/v1/media/')) {
+    const suffix = trimmed.slice('/api/v1'.length);
+    return attachMediaToken(`${apiBase}${suffix}`);
+  }
+
+  if (trimmed.startsWith('/media/')) {
+    return attachMediaToken(`${apiBase}${trimmed}`);
+  }
+
+  if (/^https?:\/\//i.test(trimmed)) {
+    try {
+      const parsed = new URL(trimmed);
+      if (parsed.pathname.startsWith('/api/v1/media/')) {
+        return attachMediaToken(trimmed);
+      }
+    } catch {
+      return trimmed;
+    }
+    return trimmed;
+  }
+
+  return trimmed;
+}
 
 async function requestJson<T>(
   path: string,
   init?: RequestInit
 ): Promise<T> {
-  const response = await fetch(`${API_BASE}${path}`, {
+  const headers = new Headers(init?.headers);
+  if (!headers.has('Content-Type')) {
+    headers.set('Content-Type', 'application/json');
+  }
+  if (runtimeConfig.sessionToken && !headers.has('Authorization')) {
+    headers.set('Authorization', `Bearer ${runtimeConfig.sessionToken}`);
+  }
+
+  const response = await fetch(`${runtimeConfig.apiBaseUrl}${path}`, {
     ...init,
-    headers: {
-      'Content-Type': 'application/json',
-      ...(init?.headers ?? {}),
-    },
+    headers,
   });
 
   const text = await response.text();
@@ -90,6 +217,68 @@ function unwrapArray<T>(raw: unknown, ...candidateKeys: string[]): T[] {
 export const api = {
   getHealth(): Promise<HealthResponse> {
     return requestJson<HealthResponse>('/health');
+  },
+
+  getRecoveryStatus(): Promise<VaultRecoveryStatus> {
+    return requestJson<VaultRecoveryStatus>('/system/recovery-status');
+  },
+
+  resetCredentials(payload: CredentialResetRequest): Promise<CredentialResetResponse> {
+    return requestJson<CredentialResetResponse>('/system/recovery/reset-credentials', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  getSettings(): Promise<AppSettingsView> {
+    return requestJson<AppSettingsView>('/settings');
+  },
+
+  updateSettings(payload: UpdateAppSettingsRequest): Promise<AppSettingsView> {
+    return requestJson<AppSettingsView>('/settings', {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  testAiConnection(
+    payload?: TestAiConnectionRequest
+  ): Promise<TestAiConnectionResponse> {
+    return requestJson<TestAiConnectionResponse>('/settings/test-ai', {
+      method: 'POST',
+      body: JSON.stringify(payload ?? {}),
+    });
+  },
+
+  getAdapterPacks(): Promise<AdapterPackStateResponse> {
+    return requestJson<AdapterPackStateResponse>('/adapter-packs');
+  },
+
+  checkAdapterPackUpdate(manifestUrl?: string): Promise<AdapterPackStateResponse> {
+    return requestJson<AdapterPackStateResponse>('/adapter-packs/check-update', {
+      method: 'POST',
+      body: JSON.stringify(
+        manifestUrl && manifestUrl.trim().length > 0
+          ? { manifest_url: manifestUrl.trim() }
+          : {}
+      ),
+    });
+  },
+
+  importAdapterPack(
+    envelope: SignedAdapterPackEnvelope
+  ): Promise<AdapterPackStateResponse> {
+    return requestJson<AdapterPackStateResponse>('/adapter-packs/import', {
+      method: 'POST',
+      body: JSON.stringify(envelope),
+    });
+  },
+
+  rollbackAdapterPack(): Promise<AdapterPackStateResponse> {
+    return requestJson<AdapterPackStateResponse>('/adapter-packs/rollback', {
+      method: 'POST',
+      body: JSON.stringify({}),
+    });
   },
 
   async getComplianceRules(): Promise<ProhibitedRule[]> {
@@ -152,6 +341,26 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(payload),
     });
+  },
+
+  updateAccount(
+    id: string,
+    payload: UpdateChannelAccountRequest
+  ): Promise<ChannelAccount> {
+    return requestJson<ChannelAccount>(`/accounts/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  runAccountPreflight(id: string): Promise<EnvironmentPreflightReport> {
+    return requestJson<EnvironmentPreflightReport>(
+      `/accounts/${encodeURIComponent(id)}/preflight`,
+      {
+        method: 'POST',
+        body: JSON.stringify({}),
+      }
+    );
   },
 
   triggerAccountLogin(id: string): Promise<ChannelAccount | Record<string, unknown>> {
@@ -280,7 +489,12 @@ export const api = {
   },
 
   mediaUrl(renditionId: string, filename: string): string {
-    return `${API_BASE}/media/${encodeURIComponent(renditionId)}/${encodeURIComponent(filename)}`;
+    const rawPath = `/api/v1/media/${encodeURIComponent(renditionId)}/${encodeURIComponent(filename)}`;
+    return resolveMediaOriginUrl(rawPath);
+  },
+
+  resolveImageUrl(rawUrl: string): string {
+    return resolveMediaOriginUrl(rawUrl);
   },
 };
 

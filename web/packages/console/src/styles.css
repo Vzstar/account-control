@@ -163,12 +163,40 @@ textarea {
   color: #fda4af;
 }
 
+.nav-count.warn {
+  background: rgba(217, 119, 6, 0.28);
+  color: #fcd34d;
+}
+
+.nav-item:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
 .rail-footer {
   border-top: 1px solid #1f2430;
   padding: 14px 10px 4px;
   display: flex;
   flex-direction: column;
   gap: 8px;
+}
+
+.rail-meta-text {
+  font-size: 11px;
+  color: var(--ink-rail-muted);
+}
+
+.rail-mode-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11px;
+  font-weight: 600;
+  color: #cbd5e1;
+  background: #1b202b;
+  border: 1px solid #2b3243;
+  border-radius: var(--radius-sm);
+  padding: 4px 8px;
 }
 
 .health-row {
@@ -549,6 +577,242 @@ tr:last-child td {
   color: #065f46;
 }
 
+.banner-blue {
+  background: var(--blue-soft);
+  border-color: #bfdbfe;
+  color: #1e3a8a;
+}
+
+.grid-3 {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 14px;
+}
+
+.btn-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  border: none;
+  background: transparent;
+  padding: 2px 4px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--blue);
+  cursor: pointer;
+}
+
+.btn-link:hover {
+  text-decoration: underline;
+}
+
+/* Expandable Table Detail Rows (Inline Edit & Preflight Report) */
+.detail-row td {
+  background: #f9fafb;
+  padding: 14px 16px;
+}
+
+.inline-edit-panel {
+  background: var(--bg-surface);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-md);
+  padding: 14px 16px;
+}
+
+.preflight-panel {
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  padding: 16px;
+}
+
+.preflight-meta-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(175px, 1fr));
+  gap: 10px;
+}
+
+.preflight-metric-val {
+  font-size: 13px;
+  font-weight: 700;
+  margin-top: 4px;
+  word-break: break-all;
+}
+
+.preflight-metric-sub {
+  font-size: 11px;
+  color: var(--ink-muted);
+  margin-top: 3px;
+}
+
+.preflight-check-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.preflight-check-item {
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-subtle);
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.preflight-check-pass {
+  background: #f7fdf9;
+  border-color: #bbf7d0;
+}
+
+.preflight-check-warn {
+  background: var(--amber-soft);
+  border-color: #fde68a;
+}
+
+.preflight-check-fail {
+  background: var(--rose-soft);
+  border-color: #fecaca;
+}
+
+.preflight-check-msg {
+  font-size: 13px;
+  color: var(--ink-primary);
+}
+
+.preflight-check-detail {
+  font-size: 11px;
+  color: var(--ink-secondary);
+  word-break: break-word;
+}
+
+/* System Settings */
+.settings-page {
+  max-width: 1200px;
+}
+
+.settings-role-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 16px;
+}
+
+.settings-role-card {
+  background: #fafbfc;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  padding: 14px 16px;
+  gap: 12px;
+}
+
+.settings-role-title {
+  font-size: 14px;
+  font-weight: 700;
+  color: var(--ink-primary);
+}
+
+.settings-role-sub {
+  font-size: 12px;
+  color: var(--ink-muted);
+  margin-top: 2px;
+}
+
+.ai-test-result {
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-subtle);
+  padding: 12px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.ai-test-ok {
+  background: var(--emerald-soft);
+  border-color: #a7f3d0;
+  color: #065f46;
+}
+
+.ai-test-fail {
+  background: var(--rose-soft);
+  border-color: #fecaca;
+  color: #991b1b;
+}
+
+.ai-test-message {
+  font-size: 13px;
+  word-break: break-word;
+}
+
+/* Guided Credential Recovery */
+.recovery-shell {
+  max-width: 960px;
+  margin: 8px auto 0;
+}
+
+.recovery-card {
+  padding: 24px 26px;
+}
+
+.recovery-icon-wrap {
+  width: 42px;
+  height: 42px;
+  border-radius: var(--radius-md);
+  background: var(--rose-soft);
+  border: 1px solid #fecaca;
+  color: var(--rose);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.recovery-box {
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-subtle);
+  padding: 16px;
+  gap: 10px;
+}
+
+.recovery-box-danger {
+  background: #fffafa;
+  border-color: #fecaca;
+}
+
+.recovery-box-safe {
+  background: #f8fdfb;
+  border-color: #a7f3d0;
+}
+
+.recovery-list {
+  margin: 0;
+  padding-left: 18px;
+  font-size: 13px;
+  color: var(--ink-secondary);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.recovery-hint {
+  font-size: 12px;
+  color: var(--ink-secondary);
+  line-height: 1.5;
+}
+
+.recovery-counts-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(110px, 1fr));
+  gap: 8px;
+}
+
+.recovery-confirm-bar {
+  background: var(--bg-subtle);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  padding: 16px;
+  gap: 12px;
+}
+
 /* 3:4 Card Preview Stage */
 .preview-frame {
   position: relative;
@@ -702,7 +966,9 @@ tr:last-child td {
 
 @media (max-width: 1080px) {
   .grid-2,
-  .grid-sidebar {
+  .grid-3,
+  .grid-sidebar,
+  .settings-role-grid {
     grid-template-columns: 1fr;
   }
 }

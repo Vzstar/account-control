@@ -10,7 +10,7 @@ RUN if [ "$USE_RSPROXY" = "1" ]; then \
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
 
-RUN cargo build --release --bin account-control-server
+RUN cargo build --release -p account-control-core --bin account-control-server
 
 FROM node:22-bookworm-slim AS node-builder
 WORKDIR /src/web
@@ -20,44 +20,31 @@ RUN corepack enable && corepack prepare pnpm@11.3.0 --activate
 COPY web/package.json web/pnpm-lock.yaml web/pnpm-workspace.yaml web/tsconfig.base.json ./
 COPY web/packages/shared-types ./packages/shared-types
 COPY web/packages/card-renderer ./packages/card-renderer
+COPY web/packages/sidecar ./packages/sidecar
 
-RUN pnpm install --frozen-lockfile --filter @account-control/shared-types... --filter @account-control/card-renderer... \
+RUN pnpm install --frozen-lockfile --filter @account-control/shared-types... --filter @account-control/card-renderer... --filter @account-control/sidecar... \
     && pnpm --filter @account-control/shared-types build \
-    && pnpm --filter @account-control/card-renderer build
+    && pnpm --filter @account-control/card-renderer build \
+    && pnpm --filter @account-control/sidecar build
 
-FROM python:3.12-bookworm AS runtime
+FROM node:22-bookworm AS runtime
 WORKDIR /app
 
 ENV DEBIAN_FRONTEND=noninteractive
-ARG APT_MIRROR=mirrors.aliyun.com
+ARG APT_MIRROR=deb.debian.org
 RUN if [ -f /etc/apt/sources.list.d/debian.sources ]; then \
       sed -i "s|http://deb.debian.org|https://${APT_MIRROR}|g; s|http://security.debian.org|https://${APT_MIRROR}|g" /etc/apt/sources.list.d/debian.sources; \
     fi && \
     apt-get update && \
-    PKGS="chromium xvfb x11vnc novnc websockify fluxbox fonts-noto-cjk curl ca-certificates" && \
-    apt-get install --print-uris -qq -y --no-install-recommends $PKGS \
-      | awk '{gsub(/\x27/, "", $1); print $1, $2}' \
-      | xargs -n 2 -P 8 sh -c 'curl -fsSL --retry 3 --max-time 120 -o "/var/cache/apt/archives/$2" "$1"' _ && \
-    apt-get install -y --no-install-recommends $PKGS \
-    && rm -rf /var/lib/apt/lists/* /var/cache/apt/archives/*.deb
-
-# Copy Node 22 binary from node-builder for the TypeScript card renderer runner
-COPY --from=node-builder /usr/local/bin/node /usr/local/bin/node
+    apt-get install -y --no-install-recommends \
+      chromium xvfb x11vnc novnc websockify fluxbox fonts-noto-cjk python3 python3-fonttools curl ca-certificates && \
+    rm -rf /var/lib/apt/lists/* /var/cache/apt/archives/*.deb
 
 # Extract standalone NotoSansSC Regular + Bold .otf from NotoSansCJK .ttc for Satori
-ARG PIP_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple
 COPY docker/extract_noto_sc.py /tmp/extract_noto_sc.py
-RUN pip install --no-cache-dir -i "${PIP_INDEX_URL}" fonttools \
-    && python3 /tmp/extract_noto_sc.py \
-    && rm -f /tmp/extract_noto_sc.py \
-    && pip uninstall -y fonttools
+RUN python3 /tmp/extract_noto_sc.py && rm -f /tmp/extract_noto_sc.py
 
-# Install Python XHS browser runner into system Python (no external Chromium download needed)
-COPY runners/xhs-browser /app/runners/xhs-browser
-RUN pip install --no-cache-dir -i "${PIP_INDEX_URL}" --no-build-isolation hatchling \
-    && pip install --no-cache-dir -i "${PIP_INDEX_URL}" /app/runners/xhs-browser
-
-# Copy built Rust server binary and TypeScript card renderer
+# Copy built Rust server binary and unified Node/TypeScript sidecar
 COPY --from=rust-builder /src/target/release/account-control-server /app/bin/account-control-server
 COPY --from=node-builder /src/web /app/web
 COPY docker/backend-entrypoint.sh /app/bin/backend-entrypoint.sh
@@ -68,9 +55,10 @@ RUN sed -i 's/\r$//' /app/bin/backend-entrypoint.sh \
 
 ENV ACCOUNT_CONTROL_BIND=0.0.0.0:8787 \
     ACCOUNT_CONTROL_DATA_DIR=/app/data \
-    CARD_RENDERER_CMD="node /app/web/packages/card-renderer/dist/cli.js" \
+    ACCOUNT_CONTROL_SIDECAR_CMD="node /app/web/packages/sidecar/dist/sidecar.cjs" \
+    CARD_RENDERER_CMD="node /app/web/packages/sidecar/dist/sidecar.cjs card-render" \
     CARD_RENDERER_FONT_DIR="/usr/share/fonts/opentype/noto" \
-    XHS_BROWSER_RUNNER_CMD="xhs-browser-runner" \
+    XHS_BROWSER_RUNNER_CMD="node /app/web/packages/sidecar/dist/sidecar.cjs browser" \
     XHS_BROWSER_ENGINE="playwright" \
     XHS_BROWSER_TRANSPORT="hybrid_fetch" \
     XHS_RUNNER_CHROMIUM_PATH="/usr/bin/chromium" \

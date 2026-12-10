@@ -1,27 +1,41 @@
-import { useMemo, useState } from 'react';
+import { Fragment, useMemo, useState } from 'react';
 import {
   Activity,
+  ChevronDown,
+  ChevronUp,
   ExternalLink,
   KeyRound,
   Lock,
+  Pencil,
   Plus,
   ShieldAlert,
+  ShieldCheck,
   Trash2,
   Wrench,
 } from 'lucide-react';
 import {
   TEMPLATE_IDS,
   type ChannelAccount,
+  type ExecutionBackend,
   type Persona,
   type ProxyEndpoint,
   type ProxyScheme,
   type TemplateId,
 } from '@account-control/shared-types';
-import { api, formatError } from '../api/client.js';
-import { AccountStatusBadge, Badge } from '../components/StatusBadge.js';
+import { api, formatError, getRuntimeInfo } from '../api/client.js';
 import {
+  AccountStatusBadge,
+  Badge,
+  ExecutionBackendBadge,
+  PreflightSeverityBadge,
+  PreflightStatusBadge,
+} from '../components/StatusBadge.js';
+import {
+  EXECUTION_BACKENDS,
+  EXECUTION_BACKEND_META,
   NOVNC_URL,
   PLATFORM_LABELS,
+  PREFLIGHT_STATUS_META,
   PROXY_SCHEME_LABELS,
   TEMPLATE_LABELS,
 } from '../i18n/labels.js';
@@ -36,6 +50,17 @@ interface AccountsViewProps {
 
 type SubTab = 'accounts' | 'personas' | 'proxies';
 
+function isExternalBackend(backend: ExecutionBackend): boolean {
+  return backend === 'adspower' || backend === 'bitbrowser';
+}
+
+function maskFingerprintHash(hash?: string | null): string {
+  if (!hash) return '—';
+  const trimmed = hash.trim();
+  if (trimmed.length <= 12) return trimmed;
+  return `${trimmed.slice(0, 12)}••••`;
+}
+
 export function AccountsView({
   accounts,
   personas,
@@ -45,11 +70,24 @@ export function AccountsView({
 }: AccountsViewProps) {
   const [subTab, setSubTab] = useState<SubTab>('accounts');
   const [busyKey, setBusyKey] = useState<string | null>(null);
+  const { isDesktop } = getRuntimeInfo();
 
   const [acctPersonaId, setAcctPersonaId] = useState('');
   const [acctDisplayName, setAcctDisplayName] = useState('');
+  const [acctBackend, setAcctBackend] = useState<ExecutionBackend>('builtin_browser');
+  const [acctExternalProfileId, setAcctExternalProfileId] = useState('');
   const [acctProxyId, setAcctProxyId] = useState('');
   const [acctDevDirect, setAcctDevDirect] = useState(false);
+
+  const [editingAccount, setEditingAccount] = useState<ChannelAccount | null>(null);
+  const [editDisplayName, setEditDisplayName] = useState('');
+  const [editPersonaId, setEditPersonaId] = useState('');
+  const [editBackend, setEditBackend] = useState<ExecutionBackend>('builtin_browser');
+  const [editExternalProfileId, setEditExternalProfileId] = useState('');
+  const [editProxyId, setEditProxyId] = useState('');
+  const [editDevDirect, setEditDevDirect] = useState(false);
+
+  const [expandedPreflightId, setExpandedPreflightId] = useState<string | null>(null);
 
   const [editingPersonaId, setEditingPersonaId] = useState<string | null>(null);
   const [personaName, setPersonaName] = useState('');
@@ -81,7 +119,11 @@ export function AccountsView({
   const boundProxyOwners = useMemo(() => {
     const map = new Map<string, ChannelAccount>();
     for (const acc of accounts) {
-      if (acc.proxy_endpoint_id && acc.status !== 'archived') {
+      if (
+        acc.execution_backend === 'builtin_browser' &&
+        acc.proxy_endpoint_id &&
+        acc.status !== 'archived'
+      ) {
         map.set(acc.proxy_endpoint_id, acc);
       }
     }
@@ -89,7 +131,13 @@ export function AccountsView({
   }, [accounts]);
 
   const existingDevDirect = useMemo(
-    () => accounts.find((a) => a.is_dev_direct && a.status !== 'archived'),
+    () =>
+      accounts.find(
+        (a) =>
+          a.execution_backend === 'builtin_browser' &&
+          a.is_dev_direct &&
+          a.status !== 'archived'
+      ),
     [accounts]
   );
 
@@ -120,10 +168,19 @@ export function AccountsView({
       onNotify('amber', '请输入账号名称。');
       return;
     }
-    if (!acctDevDirect && !acctProxyId) {
+
+    if (isExternalBackend(acctBackend)) {
+      if (!acctExternalProfileId.trim()) {
+        onNotify(
+          'amber',
+          `使用 ${EXECUTION_BACKEND_META[acctBackend].shortLabel} 时必须填写唯一的外部环境 ID（external_profile_id）。`
+        );
+        return;
+      }
+    } else if (!acctDevDirect && !acctProxyId) {
       onNotify(
         'amber',
-        '请选择一个未绑定的独享代理节点，或显式勾选本地直连模式（dev_direct）。'
+        '内置浏览器模式请选择未绑定的独享代理节点，或显式勾选本地直连模式（dev_direct）。'
       );
       return;
     }
@@ -133,14 +190,111 @@ export function AccountsView({
         persona_id: resolvedPersonaId,
         platform: 'xiaohongshu',
         display_name: acctDisplayName.trim(),
-        proxy_endpoint_id: acctDevDirect ? null : acctProxyId,
-        is_dev_direct: acctDevDirect,
+        execution_backend: acctBackend,
+        ...(isExternalBackend(acctBackend)
+          ? {
+              external_profile_id: acctExternalProfileId.trim(),
+              proxy_endpoint_id: null,
+              is_dev_direct: false,
+            }
+          : {
+              external_profile_id: null,
+              proxy_endpoint_id: acctDevDirect ? null : acctProxyId,
+              is_dev_direct: acctDevDirect,
+            }),
       });
       setAcctDisplayName('');
+      setAcctExternalProfileId('');
       setAcctProxyId('');
       setAcctDevDirect(false);
       await onRefresh();
-      onNotify('emerald', '渠道账号登记成功。');
+      onNotify('emerald', '渠道账号登记成功，建议执行一次环境预检后再扫码登录。');
+    });
+  }
+
+  function startEditAccount(acc: ChannelAccount) {
+    setEditingAccount(acc);
+    setEditDisplayName(acc.display_name);
+    setEditPersonaId(acc.persona_id);
+    setEditBackend(acc.execution_backend ?? 'builtin_browser');
+    setEditExternalProfileId(acc.external_profile_id ?? '');
+    setEditProxyId(acc.proxy_endpoint_id ?? '');
+    setEditDevDirect(Boolean(acc.is_dev_direct));
+  }
+
+  function cancelEditAccount() {
+    setEditingAccount(null);
+  }
+
+  async function handleSaveAccountEdit(acc: ChannelAccount) {
+    if (editingAccount?.id !== acc.id) return;
+    const displayName = editDisplayName.trim();
+    const external = isExternalBackend(editBackend);
+    const profileId = external ? editExternalProfileId.trim() : null;
+    const devDirect = !external && editDevDirect;
+    const proxyId = external || devDirect ? null : editProxyId;
+    if (!displayName) {
+      onNotify('amber', '账号名称不能为空。');
+      return;
+    }
+    if (external && !profileId) {
+      onNotify(
+        'amber',
+        `使用 ${EXECUTION_BACKEND_META[editBackend].shortLabel} 时必须填写外部环境 ID。`
+      );
+      return;
+    }
+    if (!external && !devDirect && !proxyId) {
+      onNotify('amber', '内置浏览器模式必须绑定独享代理节点或开启本地直连（dev_direct）。');
+      return;
+    }
+
+    const bindingChanged =
+      editBackend !== (editingAccount.execution_backend ?? 'builtin_browser') ||
+      profileId !== (editingAccount.external_profile_id ?? null) ||
+      proxyId !== (editingAccount.proxy_endpoint_id ?? null) ||
+      devDirect !== editingAccount.is_dev_direct;
+    const personaId = editPersonaId || editingAccount.persona_id;
+    await runAction(`edit-account-${acc.id}`, async () => {
+      const updated = await api.updateAccount(acc.id, {
+        ...(displayName !== editingAccount.display_name ? { display_name: displayName } : {}),
+        ...(personaId !== editingAccount.persona_id ? { persona_id: personaId } : {}),
+        ...(bindingChanged
+          ? {
+              execution_backend: editBackend,
+              external_profile_id: profileId,
+              proxy_endpoint_id: proxyId,
+              is_dev_direct: devDirect,
+            }
+          : {}),
+      });
+      setEditingAccount(null);
+      await onRefresh();
+      onNotify('emerald', `已更新账号「${updated.display_name}」的配置。`);
+    });
+  }
+
+  async function handleRunPreflight(acc: ChannelAccount) {
+    await runAction(`preflight-${acc.id}`, async () => {
+      const report = await api.runAccountPreflight(acc.id);
+      setExpandedPreflightId(acc.id);
+      await onRefresh();
+      const meta = PREFLIGHT_STATUS_META[report.status];
+      const failCount = report.checks.filter((c) => c.severity === 'fail').length;
+      const warnCount = report.checks.filter((c) => c.severity === 'warn').length;
+      if (report.status === 'pass') {
+        onNotify('emerald', `「${acc.display_name}」${meta.label}，全部检查项正常。`);
+      } else if (report.status === 'warn') {
+        onNotify(
+          'amber',
+          `「${acc.display_name}」${meta.label}（${warnCount} 项软告警，不阻断执行，建议展开查看）。`
+        );
+      } else {
+        onNotify(
+          'rose',
+          `「${acc.display_name}」${meta.label}（命中 ${failCount} 项硬阻断，已暂停登录与草稿交付）。`
+        );
+      }
     });
   }
 
@@ -236,19 +390,24 @@ export function AccountsView({
             <ShieldAlert size={16} />
             <strong>有 {quarantinedAccounts.length} 个渠道账号处于熔断状态：</strong>
             <span>
-              {quarantinedAccounts.map((a) => a.display_name).join('、')} —— 仅暂停已熔断账号的待交付队列，请通过 noVNC 完成人工验证后解除熔断。
+              {quarantinedAccounts.map((a) => a.display_name).join('、')} —— 仅暂停已熔断账号的待交付队列，
+              {isDesktop
+                ? '请点击「解除熔断」拉起对应浏览器窗口完成人工验证并恢复队列。'
+                : '请通过本地浏览器或 noVNC 完成人工验证后点击「解除熔断」。'}
             </span>
           </div>
-          <a
-            className="btn btn-sm btn-danger"
-            href={NOVNC_URL}
-            rel="noreferrer"
-            style={{ textDecoration: 'none', flexShrink: 0 }}
-            target="_blank"
-          >
-            <ExternalLink size={12} />
-            打开 noVNC 接管
-          </a>
+          {!isDesktop && (
+            <a
+              className="btn btn-sm btn-danger"
+              href={NOVNC_URL}
+              rel="noreferrer"
+              style={{ textDecoration: 'none', flexShrink: 0 }}
+              target="_blank"
+            >
+              <ExternalLink size={12} />
+              打开 noVNC 接管
+            </a>
+          )}
         </div>
       )}
 
@@ -284,7 +443,7 @@ export function AccountsView({
             <div>
               <h2 className="panel-title">登记渠道账号</h2>
               <p className="panel-subtitle">
-                强制执行独享静态代理绑定，或全局仅允许 1 个本地直连（dev_direct）调试账号。
+                支持内置浏览器（独享代理 / 单一 dev_direct）与外部商业指纹浏览器（AdsPower / BitBrowser CDP 接管）。
               </p>
             </div>
 
@@ -316,48 +475,102 @@ export function AccountsView({
               />
             </div>
 
-            <label className="checkbox-row">
-              <input
-                type="checkbox"
-                checked={acctDevDirect}
+            <div className="field">
+              <label htmlFor="acct-backend">执行后端（Execution Backend）</label>
+              <select
+                id="acct-backend"
+                className="select"
+                value={acctBackend}
                 onChange={(e) => {
-                  setAcctDevDirect(e.target.checked);
-                  if (e.target.checked) setAcctProxyId('');
+                  const next = e.target.value as ExecutionBackend;
+                  setAcctBackend(next);
+                  if (isExternalBackend(next)) {
+                    setAcctProxyId('');
+                    setAcctDevDirect(false);
+                  } else {
+                    setAcctExternalProfileId('');
+                  }
                 }}
-              />
-              <span>标记为本地直连调试账号（dev_direct，不走代理）</span>
-            </label>
+              >
+                {EXECUTION_BACKENDS.map((backend) => (
+                  <option key={backend} value={backend}>
+                    {EXECUTION_BACKEND_META[backend].label}
+                  </option>
+                ))}
+              </select>
+            </div>
 
-            {acctDevDirect && existingDevDirect && (
-              <div className="banner banner-amber" style={{ padding: '8px 10px', fontSize: 12 }}>
-                已有活跃的本地直连账号（{existingDevDirect.display_name}）；Rust 核心限制全局最多仅允许 1 个直连账号（重复提交将返回 HTTP 409）。
-              </div>
-            )}
+            {isExternalBackend(acctBackend) ? (
+              <>
+                <div className="field">
+                  <label htmlFor="acct-ext-profile">
+                    外部环境 ID（external_profile_id）
+                  </label>
+                  <input
+                    id="acct-ext-profile"
+                    className="input mono"
+                    placeholder={
+                      acctBackend === 'adspower'
+                        ? '例如：j1a2b3c4（AdsPower 环境 user_id）'
+                        : '例如：2c9f8a...（BitBrowser 窗口 ID）'
+                    }
+                    value={acctExternalProfileId}
+                    onChange={(e) => setAcctExternalProfileId(e.target.value)}
+                  />
+                </div>
+                <div className="banner banner-blue" style={{ padding: '8px 10px', fontSize: 12 }}>
+                  <div>
+                    <strong>分权托管说明：</strong>
+                    该账号的代理出口、硬件指纹与 Cookie 持久化完全由 {EXECUTION_BACKEND_META[acctBackend].shortLabel} 托管；Rust 核心仍强制执行外部环境 ID 唯一绑定、双层环境预检、异常熔断与草稿幂等对账。
+                  </div>
+                </div>
+              </>
+            ) : (
+              <>
+                <label className="checkbox-row">
+                  <input
+                    type="checkbox"
+                    checked={acctDevDirect}
+                    onChange={(e) => {
+                      setAcctDevDirect(e.target.checked);
+                      if (e.target.checked) setAcctProxyId('');
+                    }}
+                  />
+                  <span>标记为本地直连调试账号（dev_direct，不走代理）</span>
+                </label>
 
-            {!acctDevDirect && (
-              <div className="field">
-                <label htmlFor="acct-proxy">独享代理节点</label>
-                <select
-                  id="acct-proxy"
-                  className="select"
-                  value={acctProxyId}
-                  onChange={(e) => setAcctProxyId(e.target.value)}
-                >
-                  <option value="">请选择未绑定的静态代理...</option>
-                  {proxies.map((proxy) => {
-                    const owner = boundProxyOwners.get(proxy.id);
-                    const disabled = Boolean(owner || proxy.bound_account_id);
-                    return (
-                      <option key={proxy.id} value={proxy.id} disabled={disabled}>
-                        {proxy.label}（{proxy.scheme}://{proxy.host}:{proxy.port}）
-                        {disabled
-                          ? ` [已绑定：${owner?.display_name ?? proxy.bound_account_id}]`
-                          : ''}
-                      </option>
-                    );
-                  })}
-                </select>
-              </div>
+                {acctDevDirect && existingDevDirect && (
+                  <div className="banner banner-amber" style={{ padding: '8px 10px', fontSize: 12 }}>
+                    已有活跃的本地直连账号（{existingDevDirect.display_name}）；Rust 核心限制全局最多仅允许 1 个直连账号（重复提交将返回 HTTP 409）。
+                  </div>
+                )}
+
+                {!acctDevDirect && (
+                  <div className="field">
+                    <label htmlFor="acct-proxy">独享代理节点</label>
+                    <select
+                      id="acct-proxy"
+                      className="select"
+                      value={acctProxyId}
+                      onChange={(e) => setAcctProxyId(e.target.value)}
+                    >
+                      <option value="">请选择未绑定的静态代理...</option>
+                      {proxies.map((proxy) => {
+                        const owner = boundProxyOwners.get(proxy.id);
+                        const disabled = Boolean(owner || proxy.bound_account_id);
+                        return (
+                          <option key={proxy.id} value={proxy.id} disabled={disabled}>
+                            {proxy.label}（{proxy.scheme}://{proxy.host}:{proxy.port}）
+                            {disabled
+                              ? ` [已绑定：${owner?.display_name ?? proxy.bound_account_id}]`
+                              : ''}
+                          </option>
+                        );
+                      })}
+                    </select>
+                  </div>
+                )}
+              </>
             )}
 
             <button
@@ -375,36 +588,38 @@ export function AccountsView({
               <div>
                 <h2 className="panel-title">{PLATFORM_LABELS.xiaohongshu}渠道账号</h2>
                 <p className="panel-subtitle">
-                  独立浏览器会话隔离、独享网络出口、扫码登录与熔断人工接管。
+                  多执行后端隔离、双层环境预检（硬阻断/软告警）、扫码登录、探针巡检与熔断人工接管。
                 </p>
               </div>
-              <a
-                className="btn btn-sm"
-                href={NOVNC_URL}
-                rel="noreferrer"
-                style={{ textDecoration: 'none' }}
-                target="_blank"
-                title={`扫码登录或熔断验证码接管窗口（${NOVNC_URL}）`}
-              >
-                <ExternalLink size={13} />
-                打开 noVNC 接管
-              </a>
+              {!isDesktop && (
+                <a
+                  className="btn btn-sm"
+                  href={NOVNC_URL}
+                  rel="noreferrer"
+                  style={{ textDecoration: 'none' }}
+                  target="_blank"
+                  title={`扫码登录或熔断验证码接管窗口（${NOVNC_URL}）`}
+                >
+                  <ExternalLink size={13} />
+                  打开 noVNC 接管
+                </a>
+              )}
             </div>
 
             {accounts.length === 0 ? (
               <div className="empty-state">
-                尚未登记渠道账号。请先创建人设档案并导入代理节点（或使用本地直连模式）。
+                尚未登记渠道账号。请先创建人设档案，再选择内置浏览器或 AdsPower / BitBrowser 外部环境登记账号。
               </div>
             ) : (
               <div className="table-wrap">
                 <table>
                   <thead>
                     <tr>
-                      <th>账号</th>
+                      <th>账号与人设</th>
                       <th>状态</th>
-                      <th>所属人设</th>
-                      <th>网络出口</th>
-                      <th>最近探针巡检</th>
+                      <th>执行后端与出口</th>
+                      <th>环境预检</th>
+                      <th>探针巡检</th>
                       <th>运营操作</th>
                     </tr>
                   </thead>
@@ -414,122 +629,542 @@ export function AccountsView({
                       const proxy = acc.proxy_endpoint_id
                         ? proxyById.get(acc.proxy_endpoint_id)
                         : null;
-                      return (
-                        <tr key={acc.id}>
-                          <td>
-                            <div style={{ fontWeight: 700 }}>{acc.display_name}</div>
-                            <div className="mono" style={{ fontSize: 11, color: 'var(--ink-muted)' }}>
-                              {acc.id}
-                            </div>
-                          </td>
-                          <td>
-                            <div className="stack" style={{ gap: 4 }}>
-                              <AccountStatusBadge status={acc.status} />
-                              {acc.quarantine_reason && (
-                                <span style={{ fontSize: 11, color: 'var(--rose)' }}>
-                                  {acc.quarantine_reason}
-                                </span>
-                              )}
-                            </div>
-                          </td>
-                          <td>{persona?.name ?? acc.persona_id}</td>
-                          <td>
-                            {acc.is_dev_direct ? (
-                              <Badge tone="amber">本地直连</Badge>
-                            ) : proxy ? (
-                              <div>
-                                <div style={{ fontWeight: 600, fontSize: 12 }}>{proxy.label}</div>
-                                <div className="mono" style={{ fontSize: 11, color: 'var(--ink-muted)' }}>
-                                  {proxy.scheme}://{proxy.host}:{proxy.port}
-                                </div>
-                              </div>
-                            ) : (
-                              <span className="mono" style={{ fontSize: 11 }}>
-                                {acc.proxy_endpoint_id ?? '未绑定'}
-                              </span>
-                            )}
-                          </td>
-                          <td>
-                            {acc.last_canary_at ? (
-                              <div>
-                                <Badge tone={acc.last_canary_ok ? 'emerald' : 'rose'}>
-                                  {acc.last_canary_ok ? '健康' : '异常'}
-                                </Badge>
-                                <div className="mono" style={{ fontSize: 11, color: 'var(--ink-muted)' }}>
-                                  {acc.last_canary_at}
-                                </div>
-                              </div>
-                            ) : (
-                              <span style={{ fontSize: 12, color: 'var(--ink-muted)' }}>未巡检</span>
-                            )}
-                          </td>
-                          <td>
-                            <div className="row" style={{ gap: 6 }}>
-                              <button
-                                className="btn btn-sm"
-                                disabled={busyKey !== null}
-                                onClick={() =>
-                                  runAction(`login-${acc.id}`, async () => {
-                                    await api.triggerAccountLogin(acc.id);
-                                    await onRefresh();
-                                    onNotify(
-                                      'emerald',
-                                      `已完成「${acc.display_name}」的扫码登录流程。`
-                                    );
-                                  })
-                                }
-                                title="触发后请通过 noVNC 完成小红书扫码登录"
-                                type="button"
-                              >
-                                <KeyRound size={13} />
-                                扫码登录
-                              </button>
+                      const backend = acc.execution_backend ?? 'builtin_browser';
+                      const isEditing = editingAccount?.id === acc.id;
+                      const isPreflightExpanded = expandedPreflightId === acc.id;
+                      const activeReport = acc.last_preflight_report;
 
-                              {acc.status === 'quarantined' && (
+                      return (
+                        <Fragment key={acc.id}>
+                          <tr>
+                            <td>
+                              <div style={{ fontWeight: 700 }}>{acc.display_name}</div>
+                              <div style={{ fontSize: 12, color: 'var(--ink-secondary)' }}>
+                                {persona?.name ?? acc.persona_id}
+                              </div>
+                              <div className="mono" style={{ fontSize: 11, color: 'var(--ink-muted)' }}>
+                                {acc.id}
+                              </div>
+                            </td>
+
+                            <td>
+                              <div className="stack" style={{ gap: 4 }}>
+                                <AccountStatusBadge status={acc.status} />
+                                {acc.quarantine_reason && (
+                                  <span style={{ fontSize: 11, color: 'var(--rose)', maxWidth: 180 }}>
+                                    {acc.quarantine_reason}
+                                  </span>
+                                )}
+                              </div>
+                            </td>
+
+                            <td>
+                              <div className="stack" style={{ gap: 4 }}>
+                                <ExecutionBackendBadge backend={backend} compact />
+                                {isExternalBackend(backend) ? (
+                                  <div className="mono" style={{ fontSize: 11, color: 'var(--ink-secondary)' }}>
+                                    环境 ID：{acc.external_profile_id || '未填写'}
+                                  </div>
+                                ) : acc.is_dev_direct ? (
+                                  <Badge tone="amber">本地直连</Badge>
+                                ) : proxy ? (
+                                  <div>
+                                    <div style={{ fontWeight: 600, fontSize: 12 }}>{proxy.label}</div>
+                                    <div className="mono" style={{ fontSize: 11, color: 'var(--ink-muted)' }}>
+                                      {proxy.scheme}://{proxy.host}:{proxy.port}
+                                    </div>
+                                  </div>
+                                ) : (
+                                  <span className="mono" style={{ fontSize: 11 }}>
+                                    {acc.proxy_endpoint_id ?? '未绑定代理'}
+                                  </span>
+                                )}
+                              </div>
+                            </td>
+
+                            <td>
+                              <div className="stack" style={{ gap: 4 }}>
+                                <div className="row" style={{ gap: 6 }}>
+                                  <PreflightStatusBadge status={acc.last_preflight_status} />
+                                  <button
+                                    className="btn-link"
+                                    onClick={() =>
+                                      setExpandedPreflightId(isPreflightExpanded ? null : acc.id)
+                                    }
+                                    type="button"
+                                  >
+                                    {isPreflightExpanded ? (
+                                      <>
+                                        收起
+                                        <ChevronUp size={12} />
+                                      </>
+                                    ) : (
+                                      <>
+                                        详情
+                                        <ChevronDown size={12} />
+                                      </>
+                                    )}
+                                  </button>
+                                </div>
+                                {acc.last_preflight_at ? (
+                                  <div className="mono" style={{ fontSize: 11, color: 'var(--ink-muted)' }}>
+                                    {acc.last_preflight_at}
+                                  </div>
+                                ) : (
+                                  <span style={{ fontSize: 11, color: 'var(--ink-muted)' }}>
+                                    尚未执行预检
+                                  </span>
+                                )}
+                              </div>
+                            </td>
+
+                            <td>
+                              {acc.last_canary_at ? (
+                                <div className="stack" style={{ gap: 4 }}>
+                                  <Badge tone={acc.last_canary_ok ? 'emerald' : 'rose'}>
+                                    {acc.last_canary_ok ? '健康' : '异常'}
+                                  </Badge>
+                                  <div className="mono" style={{ fontSize: 11, color: 'var(--ink-muted)' }}>
+                                    {acc.last_canary_at}
+                                  </div>
+                                </div>
+                              ) : (
+                                <span style={{ fontSize: 12, color: 'var(--ink-muted)' }}>未巡检</span>
+                              )}
+                            </td>
+
+                            <td>
+                              <div className="row" style={{ gap: 6 }}>
                                 <button
-                                  className="btn btn-sm btn-danger"
+                                  className="btn btn-sm btn-primary"
+                                  disabled={busyKey !== null}
+                                  onClick={() => void handleRunPreflight(acc)}
+                                  title="执行网络出口、IP 碰撞、WebRTC、WebDriver 与指纹隔离预检"
+                                  type="button"
+                                >
+                                  <ShieldCheck size={13} />
+                                  {busyKey === `preflight-${acc.id}` ? '预检中...' : '环境预检'}
+                                </button>
+
+                                <button
+                                  className="btn btn-sm"
                                   disabled={busyKey !== null}
                                   onClick={() =>
-                                    runAction(`resolve-${acc.id}`, async () => {
-                                      await api.resolveAccountQuarantine(acc.id);
+                                    isEditing ? cancelEditAccount() : startEditAccount(acc)
+                                  }
+                                  title="编辑账号名称、所属人设、执行后端及代理/外部环境绑定"
+                                  type="button"
+                                >
+                                  <Pencil size={13} />
+                                  {isEditing ? '收起编辑' : '编辑配置'}
+                                </button>
+
+                                <button
+                                  className="btn btn-sm"
+                                  disabled={busyKey !== null}
+                                  onClick={() =>
+                                    runAction(`login-${acc.id}`, async () => {
+                                      await api.triggerAccountLogin(acc.id);
                                       await onRefresh();
                                       onNotify(
                                         'emerald',
-                                        `已解除「${acc.display_name}」的熔断状态，排队交付已恢复。`
+                                        `已完成「${acc.display_name}」的扫码登录流程。`
                                       );
                                     })
                                   }
-                                  title="请先在 noVNC 中完成滑块验证或重登，再点击解除熔断"
+                                  title={
+                                    isDesktop
+                                      ? '触发后将在本机打开对应浏览器或指纹环境窗口完成小红书扫码登录'
+                                      : '触发后请通过浏览器或 noVNC 完成小红书扫码登录'
+                                  }
                                   type="button"
                                 >
-                                  <Wrench size={13} />
-                                  解除熔断
+                                  <KeyRound size={13} />
+                                  扫码登录
                                 </button>
-                              )}
 
-                              <button
-                                className="btn btn-sm"
-                                disabled={busyKey !== null}
-                                onClick={() =>
-                                  runAction(`canary-${acc.id}`, async () => {
-                                    const res = await api.runAccountCanary(acc.id);
-                                    await onRefresh();
-                                    onNotify(
-                                      res.ok ? 'emerald' : 'rose',
-                                      res.ok
-                                        ? `「${acc.display_name}」探针巡检正常。`
-                                        : `「${acc.display_name}」探针巡检异常：${res.message ?? res.canary_checks?.details ?? '请查看审计日志'}`
-                                    );
-                                  })
-                                }
-                                type="button"
-                              >
-                                <Activity size={13} />
-                                探针巡检
-                              </button>
-                            </div>
-                          </td>
-                        </tr>
+                                {acc.status === 'quarantined' && (
+                                  <button
+                                    className="btn btn-sm btn-danger"
+                                    disabled={busyKey !== null}
+                                    onClick={() =>
+                                      runAction(`resolve-${acc.id}`, async () => {
+                                        await api.resolveAccountQuarantine(acc.id);
+                                        await onRefresh();
+                                        onNotify(
+                                          'emerald',
+                                          `已解除「${acc.display_name}」的熔断状态，排队交付已恢复。`
+                                        );
+                                      })
+                                    }
+                                    title="拉起接管窗口完成滑块验证或重登，并恢复排队交付"
+                                    type="button"
+                                  >
+                                    <Wrench size={13} />
+                                    解除熔断
+                                  </button>
+                                )}
+
+                                <button
+                                  className="btn btn-sm"
+                                  disabled={busyKey !== null}
+                                  onClick={() =>
+                                    runAction(`canary-${acc.id}`, async () => {
+                                      const res = await api.runAccountCanary(acc.id);
+                                      await onRefresh();
+                                      onNotify(
+                                        res.ok ? 'emerald' : 'rose',
+                                        res.ok
+                                          ? `「${acc.display_name}」探针巡检正常。`
+                                          : `「${acc.display_name}」探针巡检异常：${res.message ?? res.canary_checks?.details ?? '请查看审计日志'}`
+                                      );
+                                    })
+                                  }
+                                  type="button"
+                                >
+                                  <Activity size={13} />
+                                  探针巡检
+                                </button>
+                              </div>
+                            </td>
+                          </tr>
+
+                          {isEditing && (
+                            <tr className="detail-row">
+                              <td colSpan={6}>
+                                <div className="inline-edit-panel stack">
+                                  <div className="row-between">
+                                    <strong>编辑账号配置 · {acc.display_name}</strong>
+                                    <button
+                                      className="btn btn-sm"
+                                      onClick={cancelEditAccount}
+                                      type="button"
+                                    >
+                                      取消
+                                    </button>
+                                  </div>
+
+                                  <div className="grid-3">
+                                    <div className="field">
+                                      <label htmlFor={`edit-name-${acc.id}`}>账号名称</label>
+                                      <input
+                                        id={`edit-name-${acc.id}`}
+                                        className="input"
+                                        value={editDisplayName}
+                                        onChange={(e) => setEditDisplayName(e.target.value)}
+                                      />
+                                    </div>
+
+                                    <div className="field">
+                                      <label htmlFor={`edit-persona-${acc.id}`}>所属人设</label>
+                                      <select
+                                        id={`edit-persona-${acc.id}`}
+                                        className="select"
+                                        value={editPersonaId}
+                                        onChange={(e) => setEditPersonaId(e.target.value)}
+                                      >
+                                        {personas.map((p) => (
+                                          <option key={p.id} value={p.id}>
+                                            {p.name}
+                                          </option>
+                                        ))}
+                                      </select>
+                                    </div>
+
+                                    <div className="field">
+                                      <label htmlFor={`edit-backend-${acc.id}`}>执行后端</label>
+                                      <select
+                                        id={`edit-backend-${acc.id}`}
+                                        className="select"
+                                        value={editBackend}
+                                        onChange={(e) => {
+                                          const next = EXECUTION_BACKENDS.find(
+                                            (option) => option === e.target.value
+                                          );
+                                          if (!next || next === editBackend) return;
+                                          setEditBackend(next);
+                                          setEditExternalProfileId(
+                                            next === editingAccount?.execution_backend
+                                              ? editingAccount.external_profile_id ?? ''
+                                              : ''
+                                          );
+                                          if (isExternalBackend(next)) {
+                                            setEditProxyId('');
+                                            setEditDevDirect(false);
+                                          }
+                                        }}
+                                      >
+                                        {EXECUTION_BACKENDS.map((b) => (
+                                          <option key={b} value={b}>
+                                            {EXECUTION_BACKEND_META[b].label}
+                                          </option>
+                                        ))}
+                                      </select>
+                                    </div>
+                                  </div>
+
+                                  {isExternalBackend(editBackend) ? (
+                                    <div className="grid-2">
+                                      <div className="field">
+                                        <label htmlFor={`edit-ext-${acc.id}`}>
+                                          外部环境 ID（external_profile_id）
+                                        </label>
+                                        <input
+                                          id={`edit-ext-${acc.id}`}
+                                          className="input mono"
+                                          placeholder="填写唯一外部指纹环境 ID"
+                                          value={editExternalProfileId}
+                                          onChange={(e) =>
+                                            setEditExternalProfileId(e.target.value)
+                                          }
+                                        />
+                                      </div>
+                                      <div className="banner banner-blue" style={{ padding: '8px 10px', fontSize: 12 }}>
+                                        切换至 {EXECUTION_BACKEND_META[editBackend].shortLabel} 后，代理与 Cookie 由外部浏览器托管，Rust 核心保留唯一环境 ID 约束、环境预检与熔断保护。
+                                      </div>
+                                    </div>
+                                  ) : (
+                                    <div className="grid-2">
+                                      <div className="field">
+                                        <label htmlFor={`edit-proxy-${acc.id}`}>独享代理节点</label>
+                                        <select
+                                          id={`edit-proxy-${acc.id}`}
+                                          className="select"
+                                          disabled={editDevDirect}
+                                          value={editProxyId}
+                                          onChange={(e) => setEditProxyId(e.target.value)}
+                                        >
+                                          <option value="">请选择未绑定的静态代理...</option>
+                                          {proxies.map((px) => {
+                                            const owner = boundProxyOwners.get(px.id);
+                                            const occupiedByOther =
+                                              Boolean(owner && owner.id !== acc.id) ||
+                                              Boolean(
+                                                px.bound_account_id &&
+                                                  px.bound_account_id !== acc.id
+                                              );
+                                            return (
+                                              <option
+                                                key={px.id}
+                                                value={px.id}
+                                                disabled={occupiedByOther}
+                                              >
+                                                {px.label}（{px.scheme}://{px.host}:{px.port}）
+                                                {occupiedByOther
+                                                  ? ` [已绑定：${owner?.display_name ?? px.bound_account_id}]`
+                                                  : ''}
+                                              </option>
+                                            );
+                                          })}
+                                        </select>
+                                      </div>
+
+                                      <div className="stack" style={{ gap: 6, justifyContent: 'center' }}>
+                                        <label className="checkbox-row">
+                                          <input
+                                            type="checkbox"
+                                            checked={editDevDirect}
+                                            onChange={(e) => {
+                                              setEditDevDirect(e.target.checked);
+                                              if (e.target.checked) setEditProxyId('');
+                                            }}
+                                          />
+                                          <span>本地直连调试账号（dev_direct）</span>
+                                        </label>
+                                        {editDevDirect &&
+                                          existingDevDirect &&
+                                          existingDevDirect.id !== acc.id && (
+                                            <span style={{ fontSize: 12, color: 'var(--amber)' }}>
+                                              注意：账号「{existingDevDirect.display_name}」已占用全局唯一的 dev_direct 配额。
+                                            </span>
+                                          )}
+                                      </div>
+                                    </div>
+                                  )}
+
+                                  <div className="row-between">
+                                    <span style={{ fontSize: 12, color: 'var(--ink-muted)' }}>
+                                      换绑后需重新预检和登录。正在投递或等待对账时，请先处理相关草稿。
+                                    </span>
+                                    <button
+                                      className="btn btn-sm btn-accent"
+                                      disabled={busyKey !== null}
+                                      onClick={() => void handleSaveAccountEdit(acc)}
+                                      type="button"
+                                    >
+                                      {busyKey === `edit-account-${acc.id}`
+                                        ? '保存中...'
+                                        : '保存账号配置'}
+                                    </button>
+                                  </div>
+                                </div>
+                              </td>
+                            </tr>
+                          )}
+
+                          {isPreflightExpanded && (
+                            <tr className="detail-row">
+                              <td colSpan={6}>
+                                <div className="preflight-panel stack">
+                                  <div className="row-between">
+                                    <div className="row" style={{ gap: 8 }}>
+                                      <strong>环境预检报告详情 · {acc.display_name}</strong>
+                                      <PreflightStatusBadge
+                                        status={activeReport?.status ?? acc.last_preflight_status}
+                                      />
+                                      <ExecutionBackendBadge
+                                        backend={activeReport?.execution_backend ?? backend}
+                                        compact
+                                      />
+                                    </div>
+                                    <div className="row" style={{ gap: 8 }}>
+                                      {activeReport?.checked_at && (
+                                        <span className="mono" style={{ fontSize: 11, color: 'var(--ink-muted)' }}>
+                                          检测时间：{activeReport.checked_at}
+                                        </span>
+                                      )}
+                                      <button
+                                        className="btn btn-sm btn-primary"
+                                        disabled={busyKey !== null}
+                                        onClick={() => void handleRunPreflight(acc)}
+                                        type="button"
+                                      >
+                                        <ShieldCheck size={12} />
+                                        立即重跑预检
+                                      </button>
+                                    </div>
+                                  </div>
+
+                                  {!activeReport ? (
+                                    <div className="empty-state" style={{ padding: 18 }}>
+                                      该账号暂无环境预检报告，请点击上方「立即重跑预检」完成隔离与网络出口验证。
+                                    </div>
+                                  ) : (
+                                    <>
+                                      <div className="preflight-meta-grid">
+                                        <div className="metric-card">
+                                          <div className="metric-label">观测出口 IP</div>
+                                          <div className="preflight-metric-val mono">
+                                            {activeReport.observed_egress_ip || '未获取'}
+                                          </div>
+                                          {activeReport.datacenter_ip !== null &&
+                                            activeReport.datacenter_ip !== undefined && (
+                                              <div className="preflight-metric-sub">
+                                                {activeReport.datacenter_ip
+                                                  ? '疑似机房/数据中心 IP'
+                                                  : '住宅/常规网络特征'}
+                                              </div>
+                                            )}
+                                        </div>
+
+                                        <div className="metric-card">
+                                          <div className="metric-label">代理延迟</div>
+                                          <div className="preflight-metric-val mono">
+                                            {activeReport.proxy_latency_ms !== null &&
+                                            activeReport.proxy_latency_ms !== undefined
+                                              ? `${activeReport.proxy_latency_ms} ms`
+                                              : '—'}
+                                          </div>
+                                          <div className="preflight-metric-sub">
+                                            阈值：超过 1500 ms 触发软告警
+                                          </div>
+                                        </div>
+
+                                        <div className="metric-card">
+                                          <div className="metric-label">出口地理 / 时区</div>
+                                          <div className="preflight-metric-val mono">
+                                            {[
+                                              activeReport.observed_geo_country,
+                                              activeReport.observed_geo_timezone,
+                                            ]
+                                              .filter(Boolean)
+                                              .join(' · ') || '—'}
+                                          </div>
+                                          <div className="preflight-metric-sub mono">
+                                            浏览器：
+                                            {[
+                                              activeReport.browser_timezone,
+                                              activeReport.browser_locale,
+                                            ]
+                                              .filter(Boolean)
+                                              .join(' / ') || '—'}
+                                          </div>
+                                        </div>
+
+                                        <div className="metric-card">
+                                          <div className="metric-label">WebDriver 特征</div>
+                                          <div className="preflight-metric-val">
+                                            {activeReport.webdriver_detected === true ? (
+                                              <Badge tone="rose">已暴露 (true)</Badge>
+                                            ) : activeReport.webdriver_detected === false ? (
+                                              <Badge tone="emerald">未检出 (false)</Badge>
+                                            ) : (
+                                              <Badge tone="slate">未知</Badge>
+                                            )}
+                                          </div>
+                                        </div>
+
+                                        <div className="metric-card">
+                                          <div className="metric-label">WebRTC 探测 IP</div>
+                                          <div className="preflight-metric-val mono">
+                                            {activeReport.webrtc_ips.length > 0
+                                              ? activeReport.webrtc_ips.join(', ')
+                                              : '未检出外泄'}
+                                          </div>
+                                        </div>
+
+                                        <div className="metric-card">
+                                          <div className="metric-label">脱敏指纹哈希前缀</div>
+                                          <div
+                                            className="preflight-metric-val mono"
+                                            title="完整指纹哈希仅用于同宿主机/外部环境碰撞检测"
+                                          >
+                                            {maskFingerprintHash(activeReport.fingerprint_hash)}
+                                          </div>
+                                        </div>
+                                      </div>
+
+                                      <div className="stack" style={{ gap: 8 }}>
+                                        <strong style={{ fontSize: 13 }}>
+                                          分项检查清单（共 {activeReport.checks.length} 项）
+                                        </strong>
+                                        <div className="preflight-check-list">
+                                          {activeReport.checks.map((chk) => (
+                                            <div
+                                              key={chk.id}
+                                              className={`preflight-check-item preflight-check-${chk.severity}`}
+                                            >
+                                              <div className="row-between">
+                                                <div className="row" style={{ gap: 8 }}>
+                                                  <PreflightSeverityBadge
+                                                    severity={chk.severity}
+                                                  />
+                                                  <strong>{chk.label}</strong>
+                                                  <span className="mono" style={{ fontSize: 11, color: 'var(--ink-muted)' }}>
+                                                    {chk.id}
+                                                  </span>
+                                                </div>
+                                                <span style={{ fontSize: 12, fontWeight: 600 }}>
+                                                  {chk.passed ? '已通过' : chk.severity === 'fail' ? '阻断执行' : '需关注'}
+                                                </span>
+                                              </div>
+                                              <div className="preflight-check-msg">{chk.message}</div>
+                                              {chk.detail && (
+                                                <div className="preflight-check-detail mono">
+                                                  {chk.detail}
+                                                </div>
+                                              )}
+                                            </div>
+                                          ))}
+                                        </div>
+                                      </div>
+                                    </>
+                                  )}
+                                </div>
+                              </td>
+                            </tr>
+                          )}
+                        </Fragment>
                       );
                     })}
                   </tbody>
@@ -747,7 +1382,7 @@ export function AccountsView({
             <div>
               <h2 className="panel-title">导入静态代理节点</h2>
               <p className="panel-subtitle">
-                代理密码仅支持写入，由 Rust 核心使用 AEAD 加密落盘，列表查询接口永不明文回显。
+                代理密码仅支持写入，由 Rust 核心使用 AEAD 加密落盘，列表查询接口永不明文回显（仅适用于内置浏览器模式）。
               </p>
             </div>
 

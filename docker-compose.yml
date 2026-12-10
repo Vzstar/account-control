@@ -11,9 +11,10 @@ services:
     environment:
       ACCOUNT_CONTROL_BIND: "0.0.0.0:8787"
       ACCOUNT_CONTROL_DATA_DIR: "/app/data"
-      CARD_RENDERER_CMD: "node /app/web/packages/card-renderer/dist/cli.js"
+      ACCOUNT_CONTROL_SIDECAR_CMD: "node /app/web/packages/sidecar/dist/sidecar.cjs"
+      CARD_RENDERER_CMD: "node /app/web/packages/sidecar/dist/sidecar.cjs card-render"
       CARD_RENDERER_FONT_DIR: "/usr/share/fonts/opentype/noto"
-      XHS_BROWSER_RUNNER_CMD: "xhs-browser-runner"
+      XHS_BROWSER_RUNNER_CMD: "node /app/web/packages/sidecar/dist/sidecar.cjs browser"
       XHS_RUNNER_CHROMIUM_PATH: "/usr/bin/chromium"
       XHS_RUNNER_NO_SANDBOX: "1"
       DISPLAY: ":99"

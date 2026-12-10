@@ -33,6 +33,12 @@ pub enum CoreError {
     #[error("runner error: {0}")]
     Runner(String),
 
+    #[error("unauthorized: {0}")]
+    Unauthorized(String),
+
+    #[error("credential reset required: {0}")]
+    RecoveryRequired(String),
+
     #[error("io error: {0}")]
     Io(String),
 }
@@ -55,6 +61,8 @@ impl CoreError {
             CoreError::Database(_) => (StatusCode::INTERNAL_SERVER_ERROR, "database_error"),
             CoreError::AiRouter(_) => (StatusCode::BAD_GATEWAY, "ai_router_error"),
             CoreError::Runner(_) => (StatusCode::BAD_GATEWAY, "runner_error"),
+            CoreError::Unauthorized(_) => (StatusCode::UNAUTHORIZED, "unauthorized"),
+            CoreError::RecoveryRequired(_) => (StatusCode::LOCKED, "credential_reset_required"),
             CoreError::Io(_) => (StatusCode::INTERNAL_SERVER_ERROR, "io_error"),
         }
     }
@@ -63,9 +71,25 @@ impl CoreError {
 impl IntoResponse for CoreError {
     fn into_response(self) -> Response {
         let (status, code) = self.status_and_code();
+        let message = self.to_string();
+        if status.is_server_error() {
+            tracing::error!(
+                status = status.as_u16(),
+                code,
+                error = %message,
+                "API request failed"
+            );
+        } else {
+            tracing::warn!(
+                status = status.as_u16(),
+                code,
+                error = %message,
+                "API request rejected"
+            );
+        }
         let body = ApiErrorBody {
             code: code.to_string(),
-            message: self.to_string(),
+            message,
         };
         (status, Json(body)).into_response()
     }
