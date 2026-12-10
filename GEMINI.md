@@ -4,7 +4,7 @@ Multi-account Xiaohongshu content production and draft-first delivery system (Ru
 
 ## Verify
 - Run full gate: `powershell -ExecutionPolicy Bypass -File scripts/verify.ps1` (prepends `.cargo\bin` and WinLibs `mingw64\bin`, then runs `python scripts/arch_lint.py`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, and `pnpm --dir web build && pnpm --dir web typecheck && pnpm --dir web test`).
-- Stage Windows desktop runtime resources (`node.exe`, `sidecar.cjs`, native modules, offline Noto Sans SC `.otf` fonts): `powershell -ExecutionPolicy Bypass -File scripts/stage-desktop-resources.ps1 -FontDir <font_dir>` (add `-BuildNsis` when `makensis.exe` is installed).
+- Stage Windows desktop runtime resources (`node.exe`, `sidecar.cjs`, native modules, offline Noto Sans SC `.otf` fonts) and optionally build the Windows x64 NSIS installer: `powershell -ExecutionPolicy Bypass -File scripts/stage-desktop-resources.ps1 -FontDir <font_dir> -BuildNsis` (Tauri auto-fetches portable NSIS into `%LOCALAPPDATA%\tauri\NSIS` without requiring admin UAC).
 
 ## Architecture & Invariants
 - `crates/account-control-core` owns all business state, SQLite (`WAL` + `TransactionBehavior::Immediate`), AEAD vault & Windows Credential Manager bootstrap/recovery, ephemeral Bearer/`media_token` auth, split-custody `ExecutionBackend` (`builtin_browser`, `adspower`, `bitbrowser`), two-tier `EnvironmentPreflight`, Ed25519-signed declarative `AdapterPack`, BYOK settings, and graceful shutdown.
@@ -14,5 +14,4 @@ Multi-account Xiaohongshu content production and draft-first delivery system (Ru
 - Delivery remains draft-only (no public auto-publish).
 
 ## Current Status (2026-12-10)
-- Phase 1.5 (Tauri desktop shell, unified Node/TS sidecar, multi-backend CDP, environment preflight, signed adapter packs, BYOK settings, guided credential recovery) is implemented and verified locally (`scripts/verify.ps1` green, desktop binary builds on Windows GNU + WinLibs).
-- Release packaging of the NSIS `.exe` installer requires `makensis.exe` and static `NotoSansSC-{Regular,Bold}.otf` fonts on the build machine.
+- Phase 1.5 (Tauri desktop shell, unified Node/TS sidecar, multi-backend CDP, environment preflight, signed adapter packs, BYOK settings, guided credential recovery) is implemented and verified locally (`scripts/verify.ps1` green, Docker Compose rebuilt and healthy, and Windows x64 NSIS installer built at `target/release/bundle/nsis/AccountControl_0.1.0_x64-setup.exe`).

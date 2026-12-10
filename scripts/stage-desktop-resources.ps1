@@ -328,14 +328,22 @@ if ($BuildNsis) {
     Write-Section "6. Building Windows x64 NSIS Installer"
     $makensis = Get-Command makensis -ErrorAction SilentlyContinue
     if (-not $makensis) {
-        $defaultNsis = "C:\Program Files (x86)\NSIS\makensis.exe"
-        if (Test-Path $defaultNsis) {
-            $env:Path = "$(Split-Path -Parent $defaultNsis);$env:Path"
-            $makensis = Get-Command makensis -ErrorAction SilentlyContinue
+        foreach ($candidate in @(
+            "$env:LOCALAPPDATA\tauri\NSIS\makensis.exe",
+            "C:\Program Files (x86)\NSIS\makensis.exe",
+            "C:\Program Files\NSIS\makensis.exe"
+        )) {
+            if (Test-Path $candidate) {
+                $env:Path = "$(Split-Path -Parent $candidate);$env:Path"
+                $makensis = Get-Command makensis -ErrorAction SilentlyContinue
+                break
+            }
         }
     }
-    if (-not $makensis) {
-        throw "NSIS (makensis.exe) is not installed on this workstation. Install NSIS (e.g. 'winget install NSIS.NSIS') and re-run with -BuildNsis."
+    if ($makensis) {
+        Write-Host "  Using NSIS: $($makensis.Source)"
+    } else {
+        Write-Host "  System makensis.exe not found; Tauri bundler will auto-download portable NSIS into %LOCALAPPDATA%\tauri\NSIS."
     }
 
     $winlibs = Get-ChildItem "$env:LOCALAPPDATA\Microsoft\WinGet\Packages\BrechtSanders.WinLibs*\mingw64\bin" -Directory -ErrorAction SilentlyContinue | Select-Object -First 1
